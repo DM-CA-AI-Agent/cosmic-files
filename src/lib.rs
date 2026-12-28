@@ -36,6 +36,8 @@ pub mod operation;
 pub mod scan;
 mod spawn_detached;
 pub mod tab;
+#[cfg(test)]
+mod test_utils;
 mod thumbnail_cacher;
 mod thumbnailer;
 pub(crate) mod trash;

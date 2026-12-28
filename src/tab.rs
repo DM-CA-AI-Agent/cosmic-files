@@ -5202,12 +5202,12 @@ mod tests {
     use test_log::test;
 
     use super::{ItemMetadata, ItemThumbnail, Location, Message, Tab, respond_to_scroll_direction};
-    use crate::app::test_utils::{
+    use crate::config::{IconSizes, TabConfig, ThumbCfg};
+    use crate::scan::scan_path;
+    use crate::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, assert_eq_tab_path, empty_fs,
         eq_path_item, filter_dirs, read_dir_sorted, simple_fs, tab_click_new,
     };
-    use crate::config::{IconSizes, TabConfig, ThumbCfg};
-    use crate::scan::scan_path;
 
     // Boilerplate for tab tests. Checks if simulated clicks selected items.
     fn tab_selects_item(

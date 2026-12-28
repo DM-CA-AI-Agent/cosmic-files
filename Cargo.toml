@@ -59,6 +59,7 @@ png = "0.18"
 jxl-image-rs-integration = "0.8"
 num_cpus = "1.17.0"
 filetime = "0.2"
+futures = "0.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 thiserror = "2.0.21"
