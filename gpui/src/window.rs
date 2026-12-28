@@ -21,9 +21,9 @@ use cosmic_files::{
     tab::View,
 };
 use cosmic_gpui::{
-    Button, ButtonKind, Column, MenuEntry, MenuState, NavItem, Table, TextInput, TextInputEvent,
-    caption, context_menu, header_bar, icon_button, progress_bar, resize_edges, scroll, switch,
-    window_frame,
+    Button, ButtonKind, Column, CosmicTheme, MenuEntry, MenuState, NavItem, Table, TextInput,
+    TextInputEvent, caption, context_menu, header_bar, icon_button, progress_bar, resize_edges,
+    rgba, scroll, switch, window_frame,
 };
 use futures::{StreamExt, channel::oneshot};
 use gpui::{
@@ -42,6 +42,7 @@ use crate::{
     rules::goes_into_itself,
     scan::scan,
     search::search,
+    tabs::Tabs,
     text::{label, text},
     thumbs::{Thumbnails, thumbnail, wants_thumbnail},
     watch::{Watch, watch},
@@ -88,7 +89,12 @@ actions!(
         Compress,
         ExtractHere,
         ExtractTo,
-        ShowProperties
+        ShowProperties,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        OpenInNewTab
     ]
 );
 
@@ -133,6 +139,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", SelectRight, context),
         KeyBinding::new("shift-left", ExtendLeft, context),
         KeyBinding::new("shift-right", ExtendRight, context),
+        KeyBinding::new("ctrl-t", NewTab, context),
+        KeyBinding::new("ctrl-w", CloseTab, context),
+        KeyBinding::new("ctrl-tab", NextTab, context),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, context),
     ]);
 }
 
@@ -181,7 +191,9 @@ struct Chooser {
 }
 
 pub struct Files {
+    /// The tab on screen.
     pub(crate) browser: Browser,
+    tabs: Tabs<Browser>,
     /// The rows as last arranged, shared with the table's callbacks.
     pub(crate) shown: Arc<[Row]>,
     pub(crate) focus: FocusHandle,
@@ -238,6 +250,7 @@ impl Files {
         browser.show_hidden = config.tab.show_hidden;
         let mut files = Self {
             browser,
+            tabs: Tabs::default(),
             shown: Arc::from([]),
             focus,
             dialog_focus: cx.focus_handle(),
@@ -463,6 +476,108 @@ impl Files {
         if self.browser.go_to(location) {
             self.navigated(window, cx);
         }
+    }
+
+    /// A file chooser and the desktop show one place at a time.
+    fn has_tabs(&self) -> bool {
+        self.chooser.is_none() && !self.is_desktop()
+    }
+
+    fn open_tab(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_tabs() {
+            return;
+        }
+        let mut browser = Browser::new(location);
+        browser.sort = self.browser.sort;
+        browser.show_hidden = self.browser.show_hidden;
+        self.tabs.open(&mut self.browser, browser);
+        self.switched(window, cx);
+    }
+
+    fn switch_tab(&mut self, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let hidden = self.browser.show_hidden;
+        if self.tabs.switch(&mut self.browser, to) {
+            // Hidden files are shown or not for the window as a whole.
+            if self.browser.show_hidden != hidden {
+                self.browser.toggle_hidden();
+            }
+            self.switched(window, cx);
+        }
+    }
+
+    /// Closing the only tab closes the window.
+    fn close_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = at == self.tabs.active();
+        let hidden = self.browser.show_hidden;
+        if self.tabs.close(&mut self.browser, at) {
+            if self.browser.show_hidden != hidden {
+                self.browser.toggle_hidden();
+            }
+            if shown {
+                self.switched(window, cx);
+            } else {
+                cx.notify();
+            }
+        } else if self.has_tabs() && self.running.is_empty() {
+            window.remove_window();
+        }
+    }
+
+    fn switched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll = UniformListScrollHandle::new();
+        self.navigated(window, cx);
+        window.focus(&self.focus, cx);
+    }
+
+    fn tab_bar(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.tabs.count() < 2 {
+            return None;
+        }
+        let theme = CosmicTheme::get(cx);
+        let lit = rgba(theme.background(false).component.hover);
+        let active = self.tabs.active();
+        let titles: Vec<SharedString> = self
+            .tabs
+            .all(&self.browser)
+            .map(|browser| title(browser.location()))
+            .collect();
+        let bar = div()
+            .flex()
+            .flex_none()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .pb(px(4.0));
+        Some(
+            bar.children(titles.into_iter().enumerate().map(|(index, name)| {
+                div()
+                    .id(("tab", index))
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(220.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(index == active, |tab| tab.bg(lit))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_tab(index, window, cx);
+                    }))
+                    .child(div().truncate().child(name))
+                    .child(
+                        div()
+                            .id(("close-tab", index))
+                            .child("\u{d7}")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(index, window, cx);
+                            })),
+                    )
+            })),
+        )
     }
 
     fn search_term(&self, cx: &App) -> String {
@@ -1291,6 +1406,15 @@ impl Files {
                 entries.push(MenuEntry::new(label("extract-here"), ExtractHere));
                 entries.push(MenuEntry::new(label("extract-to"), ExtractTo));
             }
+            if self.has_tabs()
+                && self.browser.selected_count() == 1
+                && self
+                    .browser
+                    .selection()
+                    .any(|row| row.is_dir && row.path.is_some())
+            {
+                entries.push(MenuEntry::new(label("open-in-new-tab"), OpenInNewTab));
+            }
             if self.chooser.is_none() && self.selected_file().is_some() {
                 entries.push(MenuEntry::new(label("open-with"), OpenWith));
             }
@@ -1339,6 +1463,9 @@ impl Files {
             entries.push(
                 MenuEntry::new(label("grid-view"), GridView).checked(self.view == View::Grid),
             );
+        }
+        if self.has_tabs() {
+            entries.push(MenuEntry::new(label("new-tab"), NewTab));
         }
         entries.push(MenuEntry::new(label("select-all"), SelectAll));
         entries.push(
@@ -1674,6 +1801,7 @@ impl Render for Files {
                     .as_ref()
                     .map(|search| div().px(px(8.0)).pb(px(8.0)).child(search.input.clone())),
             )
+            .children(self.tab_bar(cx))
             .child(
                 div()
                     .flex()
@@ -1811,6 +1939,31 @@ impl Files {
         let div = on!(div, ExtractTo, |f, window, cx| f.extract_to(window, cx));
         let div = on!(div, ShowProperties, |f, window, cx| f
             .show_properties(window, cx));
+        let div = on!(div, NewTab, |f, window, cx| {
+            let location = f.browser.location().clone();
+            f.open_tab(location, window, cx);
+        });
+        let div = on!(div, CloseTab, |f, window, cx| f.close_tab(
+            f.tabs.active(),
+            window,
+            cx
+        ));
+        let div = on!(div, NextTab, |f, window, cx| f.switch_tab(
+            (f.tabs.active() + 1) % f.tabs.count(),
+            window,
+            cx
+        ));
+        let div = on!(div, PreviousTab, |f, window, cx| f.switch_tab(
+            (f.tabs.active() + f.tabs.count() - 1) % f.tabs.count(),
+            window,
+            cx
+        ));
+        let div = on!(div, OpenInNewTab, |f, window, cx| {
+            let folder = f.browser.selection().find(|row| row.is_dir);
+            if let Some(path) = folder.and_then(|row| row.path.clone()) {
+                f.open_tab(Location::Path(path), window, cx);
+            }
+        });
         on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
     }
 }

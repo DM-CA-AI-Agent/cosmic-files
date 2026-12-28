@@ -13,6 +13,7 @@ mod properties;
 mod rules;
 mod scan;
 mod search;
+mod tabs;
 mod text;
 mod thumbs;
 mod watch;

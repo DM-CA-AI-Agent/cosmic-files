@@ -7,6 +7,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashSet},
     path::PathBuf,
+    sync::atomic::{self, AtomicU64},
     time::SystemTime,
 };
 
@@ -161,7 +162,10 @@ impl Browser {
     /// Starts a scan of the current location; pass the number to [`Self::loaded`].
     pub fn start_loading(&mut self) -> u64 {
         self.loading = true;
-        self.generation += 1;
+        // Unique across browsers: a window shows one tab's browser and then
+        // another's, and a late scan must not land in the wrong one.
+        static SCANS: AtomicU64 = AtomicU64::new(1);
+        self.generation = SCANS.fetch_add(1, atomic::Ordering::Relaxed);
         self.generation
     }
 
