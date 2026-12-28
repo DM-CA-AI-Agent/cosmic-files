@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 
 use cosmic_files::{
-    TrashItem, format_size,
+    TrashItem,
+    archive::ArchiveType,
+    format_size,
     mime_app::Mime,
     operation::{Operation, ReplaceRequest, ReplaceResult},
 };
@@ -19,6 +21,7 @@ use gpui::{
 };
 
 use crate::{
+    properties::Properties,
     rules::{BadName, new_path},
     text::{text, text_with},
     window::Files,
@@ -55,6 +58,23 @@ pub enum Question {
         apps: Vec<(String, String)>,
         always: bool,
     },
+    Compress {
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        kind: ArchiveType,
+        name: Entity<TextInput>,
+        /// Only zip files can have one.
+        password: Entity<TextInput>,
+        _submitted: [Subscription; 2],
+    },
+    /// An archive turned out to be locked.
+    Password {
+        paths: Box<[PathBuf]>,
+        to: PathBuf,
+        input: Entity<TextInput>,
+        _submitted: Subscription,
+    },
+    Properties(Properties),
     /// A file chooser is about to save over this file.
     Overwrite(PathBuf),
     Replace {
@@ -82,18 +102,55 @@ impl Question {
             input.set_text(initial, cx);
             input
         });
-        let submitted = cx.subscribe_in(&input, window, |files, _, event, window, cx| {
-            match event {
-                TextInputEvent::Submitted => files.confirm(window, cx),
-                // The message under the field follows what is typed.
-                TextInputEvent::Changed => cx.notify(),
-            }
-        });
+        let submitted = submit_on_enter(&input, window, cx);
         Self::Name {
             naming,
             folder,
             input,
             _submitted: submitted,
+        }
+    }
+
+    pub fn compress(
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Files>,
+    ) -> Self {
+        let name = cx.new(|cx| {
+            let mut input = TextInput::new(text("file-name"), cx).keep_text_on_escape();
+            input.set_text(initial, cx);
+            input
+        });
+        let password = cx.new(|cx| TextInput::password(text("password"), cx).keep_text_on_escape());
+        let _submitted = [
+            submit_on_enter(&name, window, cx),
+            submit_on_enter(&password, window, cx),
+        ];
+        Self::Compress {
+            paths,
+            folder,
+            kind: ArchiveType::default(),
+            name,
+            password,
+            _submitted,
+        }
+    }
+
+    pub fn password(
+        paths: Box<[PathBuf]>,
+        to: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Files>,
+    ) -> Self {
+        let input = cx.new(|cx| TextInput::password(text("password"), cx).keep_text_on_escape());
+        let _submitted = submit_on_enter(&input, window, cx);
+        Self::Password {
+            paths,
+            to,
+            input,
+            _submitted,
         }
     }
 
@@ -129,20 +186,64 @@ impl Question {
                 items: items.clone(),
             }),
             Self::EmptyTrash => Some(Operation::EmptyTrash),
-            Self::OpenWith { .. } | Self::Overwrite(_) | Self::Replace { .. } => None,
+            Self::Compress {
+                paths,
+                folder,
+                kind,
+                name,
+                password,
+                ..
+            } => {
+                let name = name.read(cx).text();
+                if name.is_empty() {
+                    return Err(BadName::Empty);
+                }
+                let to = new_path(folder, &format!("{name}{}", kind.extension()))?;
+                let password = password.read(cx).text();
+                Some(Operation::Compress {
+                    paths: paths.clone(),
+                    to,
+                    archive_type: *kind,
+                    password: (*kind == ArchiveType::Zip && !password.is_empty())
+                        .then(|| password.to_owned()),
+                })
+            }
+            Self::Password {
+                paths, to, input, ..
+            } => {
+                let password = input.read(cx).text();
+                if password.is_empty() {
+                    return Err(BadName::Empty);
+                }
+                Some(Operation::Extract {
+                    paths: paths.clone(),
+                    to: to.clone(),
+                    password: Some(password.to_owned()),
+                })
+            }
+            Self::OpenWith { .. }
+            | Self::Properties(_)
+            | Self::Overwrite(_)
+            | Self::Replace { .. } => None,
         })
     }
 
     /// Where the keys should go while this is open.
     pub fn focus_handle(&self, fallback: &FocusHandle, cx: &gpui::App) -> FocusHandle {
         match self {
-            Self::Name { input, .. } => input.focus_handle(cx),
+            Self::Name { input, .. } | Self::Password { input, .. } => input.focus_handle(cx),
+            Self::Compress { name, .. } => name.focus_handle(cx),
             _ => fallback.clone(),
         }
     }
 
     pub fn render(&self, focus: &FocusHandle, cx: &mut Context<Files>) -> AnyElement {
-        let cancel = Button::new("cancel", text("cancel"))
+        // There is nothing to call off when the panel only reports.
+        let leave = match self {
+            Self::Properties(_) => text("close"),
+            _ => text("cancel"),
+        };
+        let cancel = Button::new("cancel", leave)
             .tab_index(0)
             .on_click(cx.listener(|files, _, window, cx| files.dismiss(window, cx)));
         let confirm = |label: SharedString, kind: ButtonKind, disabled: bool| {
@@ -239,6 +340,64 @@ impl Question {
                                 .child(body(text("always-use"))),
                         );
             }
+            Self::Compress {
+                kind,
+                name,
+                password,
+                ..
+            } => {
+                let checked = self.operation(cx);
+                let problem = checked.as_ref().err().and_then(|bad| {
+                    let id = bad.message_id()?;
+                    let typed = format!("{}{}", name.read(cx).text(), kind.extension());
+                    Some(text_with(id, "filename", &typed))
+                });
+                let kinds = ArchiveType::all().iter().enumerate().map(|(index, each)| {
+                    let each = *each;
+                    Button::new(
+                        ("archive", index),
+                        SharedString::from(each.extension().to_owned()),
+                    )
+                    .kind(if each == *kind {
+                        ButtonKind::Suggested
+                    } else {
+                        ButtonKind::Standard
+                    })
+                    .tab_index(0)
+                    .on_click(cx.listener(move |files, _, _, cx| files.set_archive_type(each, cx)))
+                });
+                content = content
+                    .child(title4(text("create-archive")))
+                    .child(name.clone())
+                    .child(div().flex().gap(px(8.0)).children(kinds))
+                    .children((*kind == ArchiveType::Zip).then(|| password.clone()))
+                    .children(problem.map(caption));
+                buttons.push(
+                    confirm(text("create"), ButtonKind::Suggested, checked.is_err())
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::Password { input, .. } => {
+                content = content
+                    .child(title4(text("extract-password-required")))
+                    .child(input.clone());
+                buttons.push(
+                    confirm(
+                        text("extract-here"),
+                        ButtonKind::Suggested,
+                        self.operation(cx).is_err(),
+                    )
+                    .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                    .into_any_element(),
+                );
+            }
+            Self::Properties(properties) => {
+                content = content
+                    .child(title4(properties.name.clone()))
+                    .child(body(properties.size.clone()))
+                    .children(properties.lines.iter().cloned().map(body));
+            }
             Self::Overwrite(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 content = content
@@ -332,4 +491,16 @@ fn describe<'a>(mut names: impl ExactSizeIterator<Item = std::borrow::Cow<'a, st
         (1, Some(name)) => format!("\u{201c}{name}\u{201d}"),
         (count, _) => text_with("selected-items", "items", &count.to_string()).to_string(),
     }
+}
+
+fn submit_on_enter(
+    input: &Entity<TextInput>,
+    window: &mut Window,
+    cx: &mut Context<Files>,
+) -> Subscription {
+    cx.subscribe_in(input, window, |files, _, event, window, cx| match event {
+        TextInputEvent::Submitted => files.confirm(window, cx),
+        // The message under the field follows what is typed.
+        TextInputEvent::Changed => cx.notify(),
+    })
 }

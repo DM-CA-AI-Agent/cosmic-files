@@ -8,6 +8,7 @@ use std::{
 };
 
 use cosmic_files::{
+    archive::{ArchiveType, SUPPORTED_ARCHIVE_TYPES},
     config::Config,
     dialog::{DialogChoice, DialogKind},
     item::folder_name,
@@ -37,6 +38,7 @@ use crate::{
     dialog::{Naming, Question},
     ops::{Event, Runner},
     places::{is_favorite, places, toggle_favorite},
+    properties::{Properties, folder_size, size_line},
     rules::goes_into_itself,
     scan::scan,
     search::search,
@@ -82,7 +84,10 @@ actions!(
         ExtendLeft,
         ExtendRight,
         OpenWith,
-        ToggleFavorite
+        ToggleFavorite,
+        Compress,
+        ExtractHere,
+        ShowProperties
     ]
 );
 
@@ -121,6 +126,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", PasteFiles, context),
         KeyBinding::new("ctrl-f", Find, context),
         KeyBinding::new("ctrl-1", ListView, context),
+        KeyBinding::new("alt-enter", ShowProperties, context),
         KeyBinding::new("ctrl-2", GridView, context),
         KeyBinding::new("left", SelectLeft, context),
         KeyBinding::new("right", SelectRight, context),
@@ -812,12 +818,15 @@ impl Files {
                 }
             }
             Some(Err(_)) if running.controller.is_cancelled() => {}
-            Some(Err(error)) => {
-                self.error = Some(match error.kind {
-                    OperationErrorType::Generic(message) => message.into(),
-                    OperationErrorType::PasswordRequired => text("failed"),
-                });
-            }
+            Some(Err(error)) => match error.kind {
+                OperationErrorType::Generic(message) => self.error = Some(message.into()),
+                OperationErrorType::PasswordRequired => {
+                    if let Operation::Extract { paths, to, .. } = running.operation {
+                        let question = Question::password(paths, to, window, cx);
+                        self.ask(question, window, cx);
+                    }
+                }
+            },
             None => self.error = Some(text("failed")),
         }
         self.load(window, cx);
@@ -1043,6 +1052,101 @@ impl Files {
         }
     }
 
+    fn compress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let (Some(folder), Some(stem)) = (first.parent(), first.file_stem()) else {
+            return;
+        };
+        let (folder, stem) = (folder.to_path_buf(), stem.to_string_lossy().into_owned());
+        let question = Question::compress(paths.to_vec(), folder, &stem, window, cx);
+        self.ask(question, window, cx);
+    }
+
+    pub fn set_archive_type(&mut self, to: ArchiveType, cx: &mut Context<Self>) {
+        if let Some(Question::Compress { kind, .. }) = &mut self.question {
+            *kind = to;
+            cx.notify();
+        }
+    }
+
+    /// Whether everything selected is an archive that can be unpacked.
+    fn only_archives_selected(&self) -> bool {
+        self.browser.selection().next().is_some()
+            && self
+                .browser
+                .selection()
+                .all(|row| !row.is_dir && SUPPORTED_ARCHIVE_TYPES.contains(&row.mime.as_str()))
+    }
+
+    fn extract_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.only_archives_selected() {
+            return;
+        }
+        let paths = self.selected_paths();
+        let Some(to) = paths.first().and_then(|path| path.parent()) else {
+            return;
+        };
+        let operation = Operation::Extract {
+            to: to.to_path_buf(),
+            paths: paths.to_vec().into_boxed_slice(),
+            password: None,
+        };
+        self.start(operation, window, cx);
+    }
+
+    /// The panel for the one selected item, or for the folder shown.
+    fn show_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut selected = self.browser.selection();
+        let target = match (selected.next(), selected.next()) {
+            (Some(row), None) => row.path.clone().map(|path| (path, row.mime.clone())),
+            (None, _) => self
+                .folder()
+                .map(|path| (path, "inode/directory".to_owned())),
+            _ => None,
+        };
+        drop(selected);
+        let Some((path, mime)) = target else {
+            return;
+        };
+        let properties = match Properties::read(&path, &mime) {
+            Ok(properties) => properties,
+            Err(error) => {
+                self.error = Some(format!("{}: {error}", path.display()).into());
+                cx.notify();
+                return;
+            }
+        };
+        if path.is_dir() && !path.is_symlink() {
+            let cancel = properties.cancel_flag();
+            let flag = cancel.clone();
+            cx.spawn(async move |this, cx| {
+                let size = cx
+                    .background_executor()
+                    .spawn(async move { folder_size(path, &flag) })
+                    .await;
+                let Some(size) = size else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    let waiting = this.waiting.iter_mut();
+                    for question in this.question.iter_mut().chain(waiting) {
+                        if let Question::Properties(shown) = question
+                            && Arc::ptr_eq(&shown.cancel_flag(), &cancel)
+                        {
+                            shown.size = size_line(size);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        self.ask(Question::Properties(properties), window, cx);
+    }
+
     pub fn toggle_always(&mut self, cx: &mut Context<Self>) {
         if let Some(Question::OpenWith { always, .. }) = &mut self.question {
             *always = !*always;
@@ -1112,6 +1216,9 @@ impl Files {
         if count > 0 {
             entries.push(MenuEntry::new(label("open"), Open));
             // A file chooser picks files; it does not launch them.
+            if self.only_archives_selected() {
+                entries.push(MenuEntry::new(label("extract-here"), ExtractHere));
+            }
             if self.chooser.is_none() && self.selected_file().is_some() {
                 entries.push(MenuEntry::new(label("open-with"), OpenWith));
             }
@@ -1136,6 +1243,12 @@ impl Files {
         if self.folder().is_some() {
             entries.push(MenuEntry::new(label("new-folder"), NewFolder));
             entries.push(MenuEntry::new(label("new-file"), NewFile));
+        }
+        if count > 0 {
+            entries.push(MenuEntry::new(label("compress"), Compress));
+        }
+        if count <= 1 {
+            entries.push(MenuEntry::new(label("show-details"), ShowProperties));
         }
         if let Some(target) = self.sidebar_target() {
             let id = if is_favorite(&self.config, &target) {
@@ -1603,6 +1716,10 @@ impl Files {
         let div = on!(div, GridView, |f, _, cx| f.set_view(View::Grid, cx));
         let div = on!(div, OpenWith, |f, window, cx| f.open_with(window, cx));
         let div = on!(div, ToggleFavorite, |f, _, cx| f.toggle_favorite(cx));
+        let div = on!(div, Compress, |f, window, cx| f.compress(window, cx));
+        let div = on!(div, ExtractHere, |f, window, cx| f.extract_here(window, cx));
+        let div = on!(div, ShowProperties, |f, window, cx| f
+            .show_properties(window, cx));
         on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
     }
 }

@@ -1708,6 +1708,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "icu",
+ "jiff 0.2.46",
  "libcosmic",
  "log",
  "notify-debouncer-full",

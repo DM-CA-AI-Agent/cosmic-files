@@ -14,7 +14,7 @@ use crate::config::{Config, State};
 use crate::location::Location;
 
 pub mod app;
-mod archive;
+pub mod archive;
 pub mod channel;
 pub mod clipboard;
 pub mod config;

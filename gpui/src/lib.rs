@@ -8,6 +8,7 @@ mod dialog;
 mod grid;
 mod ops;
 mod places;
+mod properties;
 mod rules;
 mod scan;
 mod search;

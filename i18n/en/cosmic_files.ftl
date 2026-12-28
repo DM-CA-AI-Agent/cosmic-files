@@ -401,3 +401,4 @@ sort-largest-to-smallest = Largest to smallest
 search = Search
 location = Location
 always-use = Always open this kind of file with it
+close = Close
