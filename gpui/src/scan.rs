@@ -67,6 +67,11 @@ fn row(item: &Item, location: &Location) -> Row {
             ItemMetadata::Trash { entry, .. } => Some(entry.clone()),
             _ => None,
         },
+        network: item
+            .location_opt
+            .as_ref()
+            .filter(|location| matches!(location, Location::Network(..)))
+            .cloned(),
     }
 }
 

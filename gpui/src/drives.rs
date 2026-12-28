@@ -108,7 +108,8 @@ impl Drives {
 }
 
 impl Files {
-    fn asking(&self, window: &Window, cx: &mut Context<Self>) {
+    /// Makes this the window that a server's questions, such as a password, go to.
+    pub(crate) fn asking(&self, window: &Window, cx: &mut Context<Self>) {
         let asker = (window.window_handle(), cx.weak_entity());
         Drives::shared(cx).update(cx, |drives, _| drives.asker = Some(asker));
     }

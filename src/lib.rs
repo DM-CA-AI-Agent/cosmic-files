@@ -43,6 +43,12 @@ mod thumbnailer;
 pub(crate) mod trash;
 /// An entry of the trash, as [`operation::Operation`] takes it.
 pub use crate::trash::TrashItem;
+
+/// Whether there is anything to empty out of the trash.
+pub fn trash_is_empty() -> bool {
+    use crate::trash::TrashExt;
+    crate::trash::Trash::is_empty()
+}
 mod zoom;
 
 pub(crate) type FxOrderMap<K, V> = ordermap::OrderMap<K, V, rustc_hash::FxBuildHasher>;

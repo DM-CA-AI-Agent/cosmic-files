@@ -32,6 +32,8 @@ pub struct ChooserSettings {
     pub filters: Vec<DialogFilter>,
     pub filter: Option<usize>,
     pub choices: Vec<DialogChoice>,
+    /// The window asking, as a portal names it (`wayland:<handle>`), to stay above.
+    pub parent: Option<String>,
 }
 
 impl ChooserSettings {
@@ -45,6 +47,7 @@ impl ChooserSettings {
             filters: Vec::new(),
             filter: None,
             choices: Vec::new(),
+            parent: None,
         }
     }
 }
@@ -81,6 +84,14 @@ pub fn open(settings: ChooserSettings, cx: &mut App) -> oneshot::Receiver<Select
     };
     // The window is opened now, so the failure can only be waited for.
     let opened = cx.open_window(options, |window, cx| {
+        // Other kinds of handle, such as X11 ones, cannot be attached to.
+        if let Some(handle) = settings
+            .parent
+            .as_deref()
+            .and_then(|parent| parent.strip_prefix("wayland:"))
+        {
+            window.set_foreign_parent(handle);
+        }
         cx.new(|cx| Files::chooser(Location::Path(folder), settings, answer, window, cx))
     });
     cx.spawn(async move |_| {

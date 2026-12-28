@@ -1713,6 +1713,7 @@ dependencies = [
  "log",
  "notify-debouncer-full",
  "open",
+ "recently-used-xbel",
  "tempfile",
  "tokio",
  "url",

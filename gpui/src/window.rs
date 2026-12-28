@@ -9,12 +9,12 @@ use std::{
 
 use cosmic_files::{
     archive::{ArchiveType, SUPPORTED_ARCHIVE_TYPES},
-    config::{Config, TypeToSearch},
+    config::{Config, Favorite, TypeToSearch},
     dialog::{DialogChoice, DialogKind},
     item::folder_name,
     location::{Location, SearchLocation},
     mime_app::{Mime, MimeAppCache},
-    mounter::MounterAuth,
+    mounter::{MOUNTERS, MounterAuth},
     operation::{
         Controller, Operation, OperationErrorType, OperationSelection, ReplaceRequest,
         ReplaceResult,
@@ -41,7 +41,7 @@ use crate::{
     dnd::{self, Dragged},
     drives::Drives,
     ops::{Event, Runner},
-    places::{is_favorite, places, toggle_favorite},
+    places::{Place, is_favorite, places, toggle_favorite},
     properties::{Properties, folder_size, size_line, with_permission},
     rules::goes_into_itself,
     scan::scan,
@@ -100,9 +100,22 @@ actions!(
         PreviousTab,
         OpenInNewTab,
         ToggleSettings,
-        EditLocation
+        EditLocation,
+        PlaceOpenTab,
+        PlaceOpenWindow,
+        PlaceProperties,
+        PlaceRename,
+        PlaceRemove,
+        ClearRecents
     ]
 );
+
+/// One of the user's own commands, by its position in the settings.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = files, no_json)]
+pub struct RunContextAction {
+    index: usize,
+}
 
 pub(crate) const CONTEXT: &str = "Files";
 /// The width of the sidebar.
@@ -212,6 +225,7 @@ fn title(location: &Location) -> SharedString {
         Location::Trash => text("trash"),
         Location::Path(path) if path.parent().is_none() => "/".into(),
         Location::Path(path) | Location::Desktop(path, ..) => folder_name(path).0.into(),
+        Location::Network(_, name, _) => name.clone().into(),
         other => other.to_string().into(),
     }
 }
@@ -268,6 +282,8 @@ pub struct Files {
     /// Questions that came while another was open.
     waiting: VecDeque<Question>,
     pub(crate) menu: Entity<MenuState>,
+    /// The sidebar entry the menu is for; `None` when it is about the files.
+    menu_place: Option<Place>,
     chooser: Option<Chooser>,
     search: Option<Search>,
     pub(crate) config: Config,
@@ -328,6 +344,7 @@ impl Files {
             question: None,
             waiting: VecDeque::new(),
             menu,
+            menu_place: None,
             chooser: None,
             search: None,
             settings_open: false,
@@ -506,6 +523,10 @@ impl Files {
         if !self.search_term(cx).is_empty() {
             self.run_search(cx);
             return;
+        }
+        // Scanning a server may mount it first, which can need a password.
+        if matches!(self.browser.location(), Location::Network(..)) {
+            self.asking(window, cx);
         }
         let generation = self.browser.start_loading();
         let location = self.browser.location().clone();
@@ -746,6 +767,16 @@ impl Files {
     }
 
     fn go_to_typed(&mut self, typed: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // An address such as `smb://host/share` is mounted and browsed.
+        let typed = typed.trim();
+        if typed.contains("://") && !typed.starts_with("file://") {
+            self.location_bar = None;
+            window.focus(&self.focus, cx);
+            let uri = typed.to_owned();
+            self.go_to(Location::Network(uri.clone(), uri, None), window, cx);
+            cx.notify();
+            return;
+        }
         let path = typed_path(typed, dirs::home_dir(), self.folder());
         let folder = match &path {
             Some(path) if path.is_dir() => Some(path.clone()),
@@ -870,6 +901,10 @@ impl Files {
         let Some(row) = self.browser.row(index) else {
             return;
         };
+        if let Some(location) = row.network.clone().filter(|_| row.is_dir) {
+            self.go_to(location, window, cx);
+            return;
+        }
         let Some(path) = row.path.clone() else {
             // The only folder without a path is the desktop's trash icon.
             if row.is_dir && self.is_desktop() {
@@ -887,10 +922,28 @@ impl Files {
     }
 
     fn launch(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        if let Err(error) = open::that_detached(path) {
-            log::warn!("failed to open {}: {error}", path.display());
-            self.error = Some(format!("{}: {error}", path.display()).into());
-            cx.notify();
+        match open::that_detached(path) {
+            Ok(()) => self.remember(path),
+            Err(error) => {
+                log::warn!("failed to open {}: {error}", path.display());
+                self.error = Some(format!("{}: {error}", path.display()).into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Lists an opened file under Recents, if those are kept.
+    fn remember(&self, path: &Path) {
+        if !self.config.show_recents {
+            return;
+        }
+        if let Err(error) = recently_used_xbel::update_recently_used(
+            &path.to_path_buf(),
+            crate::APP_ID.to_owned(),
+            "cosmic-files".to_owned(),
+            None,
+        ) {
+            log::warn!("failed to remember {}: {error:?}", path.display());
         }
     }
 
@@ -948,7 +1001,9 @@ impl Files {
     /// The folder new files would go to, if the location is one.
     fn folder(&self) -> Option<PathBuf> {
         match self.browser.location() {
-            Location::Path(path) | Location::Desktop(path, ..) => Some(path.clone()),
+            Location::Path(path)
+            | Location::Desktop(path, ..)
+            | Location::Network(_, _, Some(path)) => Some(path.clone()),
             _ => None,
         }
     }
@@ -1004,6 +1059,31 @@ impl Files {
         };
         match question {
             Question::Replace { .. } => return,
+            Question::SidebarLabel {
+                index,
+                favorite,
+                input,
+                ..
+            } => {
+                let name = input.read(cx).text().trim().to_owned();
+                if !name.is_empty() {
+                    let (index, favorite) = (*index, favorite.clone());
+                    self.config = Config::update(|config| {
+                        if let Some(entry) = config.favorites.get_mut(index)
+                            && *entry == favorite
+                        {
+                            *entry = favorite.with_label(&name);
+                        }
+                    });
+                    self.next_question(window, cx);
+                }
+                return;
+            }
+            Question::RunAction { action, paths } => {
+                action.run(paths);
+                self.next_question(window, cx);
+                return;
+            }
             Question::NetworkDrive { input, .. } => {
                 let uri = input.read(cx).text().trim().to_owned();
                 if !uri.is_empty() {
@@ -1252,7 +1332,7 @@ impl Files {
     }
 
     fn empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if *self.browser.location() == Location::Trash && self.browser.len() > 0 {
+        if !cosmic_files::trash_is_empty() {
             self.ask(Question::EmptyTrash, window, cx);
         }
     }
@@ -1352,19 +1432,172 @@ impl Files {
     }
 
     /// The folder a sidebar command is about: the one selected, else the one shown.
-    fn sidebar_target(&self) -> Option<PathBuf> {
+    /// A folder on the network comes with the server's URI and name.
+    fn sidebar_target(&self) -> Option<(PathBuf, Option<(String, String)>)> {
+        let server = |location: &Location| match location {
+            Location::Network(uri, name, _) => Some((uri.clone(), name.clone())),
+            _ => None,
+        };
         let mut selected = self.browser.selection();
         match (selected.next(), selected.next()) {
-            (Some(row), None) if row.is_dir => row.path.clone(),
-            (None, _) => self.folder(),
+            (Some(row), None) if row.is_dir => {
+                Some((row.path.clone()?, row.network.as_ref().and_then(server)))
+            }
+            (None, _) => Some((self.folder()?, server(self.browser.location()))),
             _ => None,
         }
     }
 
     fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.sidebar_target() {
-            self.config = Config::update(|config| toggle_favorite(&mut config.favorites, path));
+        if let Some((folder, network)) = self.sidebar_target() {
+            self.config = Config::update(|config| {
+                toggle_favorite(&mut config.favorites, folder, network);
+            });
             cx.notify();
+        }
+    }
+
+    fn open_place_menu(
+        &mut self,
+        place: Place,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu(position, window, cx);
+        self.menu_place = Some(place);
+    }
+
+    /// What a right click on a sidebar entry offers.
+    fn place_entries(&self, place: &Place) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        if self.has_tabs() {
+            entries.push(MenuEntry::new(label("open-in-new-tab"), PlaceOpenTab));
+        }
+        if self.chooser.is_none() {
+            entries.push(MenuEntry::new(label("open-in-new-window"), PlaceOpenWindow));
+        }
+        if let Some(folder) = place.location.path_opt() {
+            let actions = self.action_entries(1, usize::from(folder.is_dir()));
+            if !actions.is_empty() {
+                entries.push(MenuEntry::Divider);
+                entries.extend(actions);
+            }
+        }
+        if matches!(place.location, Location::Path(..)) {
+            entries.push(MenuEntry::Divider);
+            entries.push(MenuEntry::new(label("show-details"), PlaceProperties));
+        }
+        if place.favorite.is_some() {
+            entries.push(MenuEntry::Divider);
+            entries.push(MenuEntry::new(label("change-sidebar-label"), PlaceRename));
+            entries.push(MenuEntry::new(label("remove-from-sidebar"), PlaceRemove));
+        }
+        match place.location {
+            Location::Recents => {
+                entries.push(MenuEntry::Divider);
+                entries.push(MenuEntry::new(label("clear-recents-history"), ClearRecents));
+            }
+            Location::Trash if !cosmic_files::trash_is_empty() => {
+                entries.push(MenuEntry::Divider);
+                entries.push(MenuEntry::new(label("empty-trash"), EmptyTrash));
+            }
+            _ => {}
+        }
+        entries
+    }
+
+    /// The user's own commands that fit this many files and folders.
+    fn action_entries(&self, selected: usize, folders: usize) -> Vec<MenuEntry> {
+        // A file chooser picks files; it does not run things on them.
+        if self.chooser.is_some() {
+            return Vec::new();
+        }
+        self.config
+            .context_actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| action.matches_selection(selected, folders))
+            .map(|(index, action)| MenuEntry::new(action.name.clone(), RunContextAction { index }))
+            .collect()
+    }
+
+    /// Runs a command on the sidebar entry the menu is for, or on the selection.
+    fn run_context_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = match &self.menu_place {
+            Some(place) => place.location.path_opt().cloned().into_iter().collect(),
+            None => self.selected_paths(),
+        };
+        let Some(action) = self.config.context_actions.get(index).cloned() else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if action.confirm {
+            self.ask(Question::RunAction { action, paths }, window, cx);
+        } else {
+            action.run(&paths);
+        }
+    }
+
+    fn open_place_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(place) = &self.menu_place {
+            self.open_tab(place.location.clone(), window, cx);
+        }
+    }
+
+    fn open_place_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(place) = &self.menu_place {
+            crate::open_window(place.location.clone(), cx);
+        }
+    }
+
+    fn show_place_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self
+            .menu_place
+            .as_ref()
+            .and_then(|place| place.location.path_opt())
+            .cloned();
+        if let Some(folder) = folder {
+            self.properties_of(folder, "inode/directory", window, cx);
+        }
+    }
+
+    /// The favorite the menu is for, as it is configured now.
+    fn menu_favorite(&self) -> Option<(usize, &Favorite)> {
+        let index = self.menu_place.as_ref()?.favorite?;
+        Some((index, self.config.favorites.get(index)?))
+    }
+
+    fn rename_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, favorite)) = self.menu_favorite() {
+            let favorite = favorite.clone();
+            let question = Question::sidebar_label(index, favorite, window, cx);
+            self.ask(question, window, cx);
+        }
+    }
+
+    fn remove_place(&mut self, cx: &mut Context<Self>) {
+        let Some((index, favorite)) = self.menu_favorite() else {
+            return;
+        };
+        let favorite = favorite.clone();
+        self.config = Config::update(|config| {
+            // Another window may have changed the list since the menu opened.
+            if config.favorites.get(index) == Some(&favorite) {
+                config.favorites.remove(index);
+            }
+        });
+        cx.notify();
+    }
+
+    fn clear_recents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = recently_used_xbel::clear_recently_used() {
+            log::warn!("failed to clear the recents history: {error:?}");
+            self.fail(text("failed"), cx);
+        } else if *self.browser.location() == Location::Recents {
+            self.load(window, cx);
         }
     }
 
@@ -1422,8 +1655,11 @@ impl Files {
         }
         self.next_question(window, cx);
         for mut command in commands.into_iter().flatten() {
-            if let Err(error) = cosmic_files::spawn_detached::spawn_detached(&mut command) {
-                self.error = Some(format!("{}: {error}", path.display()).into());
+            match cosmic_files::spawn_detached::spawn_detached(&mut command) {
+                Ok(()) => self.remember(&path),
+                Err(error) => {
+                    self.error = Some(format!("{}: {error}", path.display()).into());
+                }
             }
         }
     }
@@ -1535,10 +1771,19 @@ impl Files {
             _ => None,
         };
         drop(selected);
-        let Some((path, mime)) = target else {
-            return;
-        };
-        let properties = match Properties::read(&path, &mime) {
+        if let Some((path, mime)) = target {
+            self.properties_of(path, &mime, window, cx);
+        }
+    }
+
+    fn properties_of(
+        &mut self,
+        path: PathBuf,
+        mime: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let properties = match Properties::read(&path, mime) {
             Ok(properties) => properties,
             Err(error) => {
                 self.error = Some(format!("{}: {error}", path.display()).into());
@@ -1617,12 +1862,16 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        self.menu_place = None;
         self.menu
             .update(cx, |menu, cx| menu.open_at(position, window, cx));
         cx.notify();
     }
 
     pub(crate) fn menu_entries(&self) -> Vec<MenuEntry> {
+        if let Some(place) = &self.menu_place {
+            return self.place_entries(place);
+        }
         let count = self.browser.selected_count();
         let mut entries = Vec::new();
         if *self.browser.location() == Location::Trash {
@@ -1652,7 +1901,7 @@ impl Files {
                 && self
                     .browser
                     .selection()
-                    .any(|row| row.is_dir && row.path.is_some())
+                    .any(|row| row.is_dir && (row.path.is_some() || row.network.is_some()))
             {
                 entries.push(MenuEntry::new(label("open-in-new-tab"), OpenInNewTab));
             }
@@ -1676,6 +1925,14 @@ impl Files {
                 DeletePermanently,
             ));
         }
+        if count > 0 {
+            let folders = self.browser.selection().filter(|row| row.is_dir).count();
+            let actions = self.action_entries(count, folders);
+            if !actions.is_empty() {
+                entries.push(MenuEntry::Divider);
+                entries.extend(actions);
+            }
+        }
         entries.push(MenuEntry::Divider);
         if self.folder().is_some() {
             entries.push(MenuEntry::new(label("new-folder"), NewFolder));
@@ -1687,7 +1944,7 @@ impl Files {
         if count <= 1 {
             entries.push(MenuEntry::new(label("show-details"), ShowProperties));
         }
-        if let Some(target) = self.sidebar_target() {
+        if let Some((target, _)) = self.sidebar_target() {
             let id = if is_favorite(&self.config, &target) {
                 "remove-from-sidebar"
             } else {
@@ -2042,19 +2299,27 @@ impl Render for Files {
             });
 
         let mut sidebar = Vec::new();
-        for (index, entry) in places(&self.config).into_iter().enumerate() {
-            let place = entry.location;
-            let entry_location = place.clone();
-            let item = NavItem::new(("place", index), entry.label)
+        let entries = places(&self.config, !MOUNTERS.is_empty());
+        for (index, entry) in entries.into_iter().enumerate() {
+            let place = entry.location.clone();
+            let item = NavItem::new(("place", index), entry.label.clone())
                 .active(place == location)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.go_to(place.clone(), window, cx)),
                 );
-            let folder = match &entry_location {
+            let folder = match &entry.location {
                 Location::Path(path) if self.chooser.is_none() => Some(path.clone()),
                 _ => None,
             };
-            let item = div().id(("place-drop", index)).child(item);
+            let item = div()
+                .id(("place-drop", index))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        this.open_place_menu(entry.clone(), event.position, window, cx);
+                    }),
+                )
+                .child(item);
             sidebar.push(match folder {
                 Some(folder) => dnd::target(item, folder, cx.weak_entity()),
                 None => item,
@@ -2268,8 +2533,14 @@ impl Files {
         let div = on!(div, ToggleSettings, |f, window, cx| f
             .toggle_settings(window, cx));
         let div = on!(div, EditLocation, |f, window, cx| {
-            if let Some(folder) = f.folder() {
-                f.edit_location(folder.to_string_lossy().into_owned(), window, cx);
+            let address = match f.browser.location() {
+                Location::Network(uri, ..) => Some(uri.clone()),
+                _ => f
+                    .folder()
+                    .map(|folder| folder.to_string_lossy().into_owned()),
+            };
+            if let Some(address) = address {
+                f.edit_location(address, window, cx);
             }
         });
         let div = on!(div, ListView, |f, _, cx| f.set_view(View::List, cx));
@@ -2302,10 +2573,27 @@ impl Files {
         ));
         let div = on!(div, OpenInNewTab, |f, window, cx| {
             let folder = f.browser.selection().find(|row| row.is_dir);
-            if let Some(path) = folder.and_then(|row| row.path.clone()) {
-                f.open_tab(Location::Path(path), window, cx);
+            let location = folder.and_then(|row| {
+                row.network
+                    .clone()
+                    .or_else(|| row.path.clone().map(Location::Path))
+            });
+            if let Some(location) = location {
+                f.open_tab(location, window, cx);
             }
         });
+        let div = on!(div, PlaceOpenTab, |f, window, cx| f
+            .open_place_tab(window, cx));
+        let div = on!(div, PlaceOpenWindow, |f, _, cx| f.open_place_window(cx));
+        let div = on!(div, PlaceProperties, |f, window, cx| f
+            .show_place_properties(window, cx));
+        let div = on!(div, PlaceRename, |f, window, cx| f.rename_place(window, cx));
+        let div = on!(div, PlaceRemove, |f, _, cx| f.remove_place(cx));
+        let div = on!(div, ClearRecents, |f, window, cx| f
+            .clear_recents(window, cx));
+        let div = div.on_action(cx.listener(|f, action: &RunContextAction, window, cx| {
+            f.run_context_action(action.index, window, cx);
+        }));
         on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
     }
 }

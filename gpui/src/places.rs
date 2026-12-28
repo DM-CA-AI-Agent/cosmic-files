@@ -11,26 +11,33 @@ use cosmic_files::{
 
 use crate::text::text;
 
+#[derive(Clone)]
 pub struct Place {
     pub label: gpui::SharedString,
     pub location: Location,
+    /// Its position among the configured favorites; `None` for a built-in entry.
+    pub favorite: Option<usize>,
 }
 
-/// Recents, the favorites that lead somewhere, and the trash.
-pub fn places(config: &Config) -> Vec<Place> {
+impl Place {
+    fn built_in(label: &str, location: Location) -> Self {
+        Self {
+            label: text(label),
+            location,
+            favorite: None,
+        }
+    }
+}
+
+/// Recents, the favorites that lead somewhere, the trash and, if `network` can be
+/// browsed, the list of servers.
+pub fn places(config: &Config, network: bool) -> Vec<Place> {
     let mut places = Vec::new();
     if config.show_recents {
-        places.push(Place {
-            label: text("recents"),
-            location: Location::Recents,
-        });
+        places.push(Place::built_in("recents", Location::Recents));
     }
     let home = dirs::home_dir();
-    for favorite in &config.favorites {
-        // Network favorites need mounting first, which is not here yet.
-        if matches!(favorite, Favorite::Network { .. }) {
-            continue;
-        }
+    for (index, favorite) in config.favorites.iter().enumerate() {
         let Some(path) = favorite.path_opt() else {
             continue;
         };
@@ -38,17 +45,27 @@ pub fn places(config: &Config) -> Vec<Place> {
         if *favorite != Favorite::Home && Some(&path) == home.as_ref() {
             continue;
         }
-        if let Some(label) = favorite.display_name() {
-            places.push(Place {
-                label: label.into(),
-                location: Location::Path(path),
-            });
-        }
+        let Some(label) = favorite.display_name() else {
+            continue;
+        };
+        // Scanning a network location mounts it first, when it has to.
+        let location = match favorite {
+            Favorite::Network { uri, name, .. } => {
+                Location::Network(uri.clone(), name.clone(), Some(path))
+            }
+            _ => Location::Path(path),
+        };
+        places.push(Place {
+            label: label.into(),
+            location,
+            favorite: Some(index),
+        });
     }
-    places.push(Place {
-        label: text("trash"),
-        location: Location::Trash,
-    });
+    places.push(Place::built_in("trash", Location::Trash));
+    if network {
+        let root = Location::Network("network:///".to_owned(), text("networks").to_string(), None);
+        places.push(Place::built_in("networks", root));
+    }
     places
 }
 
@@ -59,12 +76,24 @@ pub fn is_favorite(config: &Config, path: &Path) -> bool {
         .any(|favorite| favorite.path_opt().as_deref() == Some(path))
 }
 
-/// Adds `path` to the sidebar, or takes it out if it is there.
-pub fn toggle_favorite(favorites: &mut Vec<Favorite>, path: PathBuf) {
+/// Adds `folder` to the sidebar, or takes it out if it is there. `server` is the URI
+/// and name of a folder on the network, which is how it gets mounted again.
+pub fn toggle_favorite(
+    favorites: &mut Vec<Favorite>,
+    folder: PathBuf,
+    server: Option<(String, String)>,
+) {
     let before = favorites.len();
-    favorites.retain(|favorite| favorite.path_opt().as_ref() != Some(&path));
+    favorites.retain(|favorite| favorite.path_opt().as_ref() != Some(&folder));
     if favorites.len() == before {
-        favorites.push(Favorite::from_path(path));
+        favorites.push(match server {
+            Some((uri, name)) => Favorite::Network {
+                uri,
+                name,
+                path: folder,
+            },
+            None => Favorite::from_path(folder),
+        });
     }
 }
 
@@ -75,9 +104,30 @@ mod tests {
     #[test]
     fn toggling_twice_leaves_the_sidebar_as_it_was() {
         let mut favorites = vec![Favorite::Home];
-        toggle_favorite(&mut favorites, "/srv".into());
+        toggle_favorite(&mut favorites, "/srv".into(), None);
         assert_eq!(favorites, [Favorite::Home, Favorite::Path("/srv".into())]);
-        toggle_favorite(&mut favorites, "/srv".into());
+        toggle_favorite(&mut favorites, "/srv".into(), None);
         assert_eq!(favorites, [Favorite::Home]);
+    }
+
+    #[test]
+    fn a_network_favorite_opens_its_server() {
+        let mut config = Config {
+            favorites: Vec::new(),
+            show_recents: false,
+            ..Config::default()
+        };
+        toggle_favorite(
+            &mut config.favorites,
+            "/run/share".into(),
+            Some(("smb://host/share".into(), "share".into())),
+        );
+        let places = places(&config, false);
+        assert_eq!(places[0].favorite, Some(0));
+        assert!(matches!(
+            &places[0].location,
+            Location::Network(uri, name, Some(path))
+                if uri == "smb://host/share" && name == "share" && path.ends_with("share")
+        ));
     }
 }

@@ -36,6 +36,8 @@ pub struct Row {
     pub mime: String,
     /// Set for the entries of the trash.
     pub trash: Option<TrashItem>,
+    /// Set for entries of a network location, which are browsed by URI.
+    pub network: Option<Location>,
 }
 
 /// The order of two rows. Folders always come first; `descending` only reverses the

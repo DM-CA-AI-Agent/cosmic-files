@@ -27,6 +27,7 @@ env_logger = "0.11"
 jiff = "0.2"
 log.workspace = true
 open = "5.4.5"
+recently-used-xbel = "1.2.0"
 url = "2.5"
 
 [dev-dependencies]

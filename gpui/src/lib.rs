@@ -38,7 +38,7 @@ pub fn init(cx: &mut gpui::App) {
     dialog::bind_keys(cx);
 }
 
-const APP_ID: &str = "com.system76.CosmicFiles";
+pub(crate) const APP_ID: &str = "com.system76.CosmicFiles";
 
 /// Opens a file window on `location`.
 pub fn open_window(location: Location, cx: &mut gpui::App) {

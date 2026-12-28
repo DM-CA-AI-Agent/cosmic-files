@@ -17,7 +17,7 @@ use cosmic_files_gpui::Location;
 use cosmic_gpui::CosmicTheme;
 use gpui::{App, QuitMode};
 
-/// The place an argument names: a path, a `file:` address, or one of the views.
+/// The place an argument names: a path, an address, or one of the views.
 fn location(argument: &OsString) -> Option<Location> {
     let text = argument.to_str();
     let path = match text {
@@ -37,9 +37,9 @@ fn location(argument: &OsString) -> Option<Location> {
                 }
             },
             // A name with a colon in it parses as an address too.
+            // A server, which is mounted when it is opened.
             Ok(url) if url.has_authority() && !Path::new(text).exists() => {
-                log::warn!("cannot open {text:?}: only local files are supported");
-                return None;
+                return Some(Location::Network(text.to_owned(), text.to_owned(), None));
             }
             _ => PathBuf::from(text),
         },
@@ -138,7 +138,14 @@ mod tests {
         assert_eq!(at("trash:///"), Some(Location::Trash));
         assert_eq!(at("--trash"), Some(Location::Trash));
         assert_eq!(at("--recents"), Some(Location::Recents));
-        assert_eq!(at("sftp://host/x"), None);
+        assert_eq!(
+            at("sftp://host/x"),
+            Some(Location::Network(
+                "sftp://host/x".into(),
+                "sftp://host/x".into(),
+                None
+            ))
+        );
         assert_eq!(at("--unknown"), None);
     }
 }

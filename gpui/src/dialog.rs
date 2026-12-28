@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use cosmic_files::{
     TrashItem,
     archive::ArchiveType,
+    config::{ContextActionPreset, Favorite},
     format_size,
+    localize::message_count,
     mime_app::Mime,
     mounter::{AuthReply, MounterAuth},
     operation::{Operation, ReplaceRequest, ReplaceResult},
@@ -113,6 +115,18 @@ pub enum Question {
         request: ReplaceRequest,
         all: bool,
     },
+    /// A new name for a favorite in the sidebar.
+    SidebarLabel {
+        index: usize,
+        favorite: Favorite,
+        input: Entity<TextInput>,
+        _submitted: Subscription,
+    },
+    /// One of the user's commands asks to be confirmed before it runs.
+    RunAction {
+        action: ContextActionPreset,
+        paths: Vec<PathBuf>,
+    },
     NetworkDrive {
         input: Entity<TextInput>,
         _submitted: Subscription,
@@ -197,6 +211,29 @@ impl Question {
         Self::Password {
             paths,
             to,
+            input,
+            _submitted,
+        }
+    }
+
+    pub fn sidebar_label(
+        index: usize,
+        favorite: Favorite,
+        window: &mut Window,
+        cx: &mut Context<Files>,
+    ) -> Self {
+        let name = favorite
+            .display_name()
+            .unwrap_or_else(|| text("filesystem").to_string());
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(text("change-sidebar-label"), cx).keep_text_on_escape();
+            input.set_text(&name, cx);
+            input
+        });
+        let _submitted = submit_on_enter(&input, window, cx);
+        Self::SidebarLabel {
+            index,
+            favorite,
             input,
             _submitted,
         }
@@ -315,6 +352,8 @@ impl Question {
                 })
             }
             Self::OpenWith { .. }
+            | Self::SidebarLabel { .. }
+            | Self::RunAction { .. }
             | Self::NetworkDrive { .. }
             | Self::MountAuth { .. }
             | Self::Properties(_)
@@ -328,6 +367,7 @@ impl Question {
         match self {
             Self::Name { input, .. }
             | Self::Password { input, .. }
+            | Self::SidebarLabel { input, .. }
             | Self::NetworkDrive { input, .. } => input.focus_handle(cx),
             Self::MountAuth {
                 username,
@@ -513,6 +553,27 @@ impl Question {
                     .child(body(text("replace-warning")));
                 buttons.push(
                     confirm(text("replace"), ButtonKind::Destructive, false)
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::SidebarLabel { input, .. } => {
+                let empty = input.read(cx).text().trim().is_empty();
+                content = content
+                    .child(title4(text("change-sidebar-label")))
+                    .child(input.clone());
+                buttons.push(
+                    confirm(text("save"), ButtonKind::Suggested, empty)
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::RunAction { action, paths } => {
+                let title = text_with("context-action-confirm-title", "name", &action.name);
+                let warning = message_count("context-action-confirm-warning", "items", paths.len());
+                content = content.child(title4(title)).children(warning.map(body));
+                buttons.push(
+                    confirm(text("run"), ButtonKind::Suggested, false)
                         .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
                         .into_any_element(),
                 );
