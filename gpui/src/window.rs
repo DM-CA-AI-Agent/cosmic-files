@@ -28,10 +28,10 @@ use cosmic_gpui::{
 };
 use futures::{StreamExt, channel::oneshot};
 use gpui::{
-    App, ClipboardItem, ClipboardKind, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    IntoElement, KeyBinding, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollStrategy,
-    SharedString, Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*,
-    px,
+    App, ClipboardEntry, ClipboardItem, ClipboardKind, Context, Entity, ExternalPaths, FocusHandle,
+    Focusable, IntoElement, KeyBinding, KeyDownEvent, MouseButton, Pixels, Point, Render,
+    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, actions,
+    div, prelude::*, px,
 };
 
 use crate::{
@@ -177,6 +177,35 @@ fn typed_path(typed: &str, home: Option<PathBuf>, shown: Option<PathBuf>) -> Opt
     }
 }
 
+/// `paths` as other file managers expect to find them on the clipboard.
+fn clipboard_files(paths: Vec<PathBuf>, cut: bool) -> ClipboardItem {
+    let text = paths
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut item =
+        ClipboardItem::new_string_with_metadata(text, if cut { "cut" } else { "copy" }.into());
+    item.entries.insert(
+        0,
+        ClipboardEntry::ExternalPaths(ExternalPaths(paths.into_iter().collect())),
+    );
+    item
+}
+
+/// The files on the clipboard and whether they were cut. Text is never taken for
+/// a file, even when it is a path.
+fn pasted_files(item: &ClipboardItem) -> Option<(Vec<PathBuf>, bool)> {
+    let paths = item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
+        _ => None,
+    })?;
+    let cut = item.entries().iter().any(|entry| {
+        matches!(entry, ClipboardEntry::String(text) if text.metadata.as_deref() == Some("cut"))
+    });
+    (!paths.is_empty()).then_some((paths, cut))
+}
+
 fn title(location: &Location) -> SharedString {
     match location {
         Location::Recents => text("recents"),
@@ -193,14 +222,6 @@ struct Running {
     operation: Operation,
     /// Dropping this cancels the operation.
     controller: Controller,
-}
-
-/// Files that were copied or cut here.
-struct Clip {
-    paths: Vec<PathBuf>,
-    cut: bool,
-    /// What was put on the system clipboard, to notice when something else is there.
-    text: String,
 }
 
 /// The search box, while it is showing.
@@ -246,7 +267,6 @@ pub struct Files {
     pub(crate) question: Option<Question>,
     /// Questions that came while another was open.
     waiting: VecDeque<Question>,
-    clip: Option<Clip>,
     pub(crate) menu: Entity<MenuState>,
     chooser: Option<Chooser>,
     search: Option<Search>,
@@ -307,7 +327,6 @@ impl Files {
             next_id: 0,
             question: None,
             waiting: VecDeque::new(),
-            clip: None,
             menu,
             chooser: None,
             search: None,
@@ -1243,40 +1262,27 @@ impl Files {
         if paths.is_empty() {
             return;
         }
-        let text = paths
-            .iter()
-            .map(|path| path.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("\n");
-        cx.write_clipboard(
-            ClipboardKind::Standard,
-            ClipboardItem::new_string(text.clone()),
-        );
-        self.clip = Some(Clip { paths, cut, text });
+        cx.write_clipboard(ClipboardKind::Standard, clipboard_files(paths, cut));
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(to) = self.folder() else {
             return;
         };
-        let current = cx
-            .read_clipboard(ClipboardKind::Standard)
-            .and_then(|item| item.text());
-        let Some(clip) = self
-            .clip
-            .as_ref()
-            .filter(|clip| current.as_ref() == Some(&clip.text))
-        else {
+        let item = cx.read_clipboard(ClipboardKind::Standard);
+        let Some((paths, cut)) = item.as_ref().and_then(pasted_files) else {
             return;
         };
-        if goes_into_itself(&clip.paths, &to) {
+        if goes_into_itself(&paths, &to) {
             self.fail(text("failed"), cx);
             return;
         }
-        let (paths, cut) = (clip.paths.clone(), clip.cut);
         if cut {
             // Cut files can be pasted once: after that they are somewhere else.
-            self.clip = None;
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(String::new()),
+            );
         }
         self.copy_or_move(paths, to, cut, window, cx);
     }
@@ -2321,6 +2327,23 @@ impl Files {
         if let Some(parent) = self.browser.parent() {
             self.go_to(parent, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn copied_and_cut_files_are_told_apart_from_text() {
+        let paths = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
+        for cut in [false, true] {
+            let item = clipboard_files(paths.clone(), cut);
+            assert_eq!(pasted_files(&item), Some((paths.clone(), cut)));
+            assert_eq!(item.text().unwrap(), "/tmp/a\n/tmp/b");
+        }
+        let text = ClipboardItem::new_string("/tmp/a".into());
+        assert_eq!(pasted_files(&text), None);
     }
 }
 
