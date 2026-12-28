@@ -30,7 +30,7 @@ pub mod location;
 mod menu;
 pub mod mime_app;
 pub mod mime_icon;
-mod mounter;
+pub mod mounter;
 mod mouse_area;
 pub mod operation;
 pub mod scan;

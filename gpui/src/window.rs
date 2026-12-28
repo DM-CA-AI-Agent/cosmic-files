@@ -14,6 +14,7 @@ use cosmic_files::{
     item::folder_name,
     location::{Location, SearchLocation},
     mime_app::{Mime, MimeAppCache},
+    mounter::MounterAuth,
     operation::{
         Controller, Operation, OperationErrorType, OperationSelection, ReplaceRequest,
         ReplaceResult,
@@ -38,6 +39,7 @@ use crate::{
     chooser::{self, ChooserSettings, Outcome, Selection, matcher, outcome, plain_label},
     dialog::{Naming, Question},
     dnd::{self, Dragged},
+    drives::Drives,
     ops::{Event, Runner},
     places::{is_favorite, places, toggle_favorite},
     properties::{Properties, folder_size, size_line, with_permission},
@@ -271,6 +273,8 @@ impl Files {
         window.focus(&focus, cx);
         let menu = cx.new(|_| MenuState::default());
         cx.observe(&menu, |_, _, cx| cx.notify()).detach();
+        let drives = Drives::shared(cx);
+        cx.observe(&drives, |_, _, cx| cx.notify()).detach();
         let runner = Runner::new()
             .inspect_err(|error| log::error!("cannot run file operations: {error}"))
             .ok();
@@ -512,7 +516,12 @@ impl Files {
         self.load(window, cx);
     }
 
-    fn go_to(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn go_to(
+        &mut self,
+        location: Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The desktop stays where it is; somewhere else gets a window of its own.
         if self.is_desktop() {
             crate::open_window(location, cx);
@@ -932,7 +941,7 @@ impl Files {
             .collect()
     }
 
-    fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.waiting.push_back(question);
             return;
@@ -976,6 +985,39 @@ impl Files {
         };
         match question {
             Question::Replace { .. } => return,
+            Question::NetworkDrive { input, .. } => {
+                let uri = input.read(cx).text().trim().to_owned();
+                if !uri.is_empty() {
+                    self.next_question(window, cx);
+                    self.connect(uri, window, cx);
+                }
+                return;
+            }
+            Question::MountAuth {
+                message,
+                username,
+                domain,
+                password,
+                remember,
+                anonymous,
+                reply,
+                ..
+            } => {
+                let typed = |input: &Option<Entity<TextInput>>| {
+                    input.as_ref().map(|input| input.read(cx).text().to_owned())
+                };
+                // It fails only if the mount has stopped waiting.
+                let _ = reply.try_send(MounterAuth {
+                    message: message.clone(),
+                    username_opt: typed(username),
+                    domain_opt: typed(domain),
+                    password_opt: typed(password),
+                    remember_opt: *remember,
+                    anonymous_opt: *anonymous,
+                });
+                self.next_question(window, cx);
+                return;
+            }
             Question::Overwrite(path) => {
                 let path = path.clone();
                 self.finish_choosing(vec![path], window);
@@ -998,6 +1040,23 @@ impl Files {
         if let Some(Question::Replace { request, .. }) = &self.question {
             let _ = request.tx.try_send(result);
             self.next_question(window, cx);
+        }
+    }
+
+    pub fn toggle_auth(&mut self, which: &str, cx: &mut Context<Self>) {
+        if let Some(Question::MountAuth {
+            remember,
+            anonymous,
+            ..
+        }) = &mut self.question
+        {
+            let option = if which == "anonymous" {
+                anonymous
+            } else {
+                remember
+            };
+            *option = option.map(|on| !on);
+            cx.notify();
         }
     }
 
@@ -1996,6 +2055,8 @@ impl Render for Files {
             });
         }
 
+        let drives = self.drive_rows(cx);
+
         let content = if !self.shown.is_empty() {
             match self.view {
                 View::List => self.table(cx).into_any_element(),
@@ -2057,7 +2118,10 @@ impl Render for Files {
                             .w(px(SIDEBAR))
                             .flex_shrink_0()
                             .p(px(8.0))
-                            .child(scroll("places", div().flex().flex_col().children(sidebar))),
+                            .child(scroll(
+                                "places",
+                                div().flex().flex_col().children(sidebar).children(drives),
+                            )),
                     )
                     .child(
                         div()

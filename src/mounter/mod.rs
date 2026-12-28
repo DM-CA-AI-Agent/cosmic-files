@@ -1,3 +1,4 @@
+use cosmic::iced::futures::{future::BoxFuture, stream::BoxStream};
 use cosmic::iced::Subscription;
 use cosmic::{Task, widget};
 use std::collections::BTreeMap;
@@ -112,6 +113,15 @@ pub enum MounterMessage {
 }
 
 pub trait Mounter: Send + Sync {
+    /// What happens to drives, for front ends without iced. There is one queue
+    /// of events, so ask once for the whole app.
+    fn watch(&self) -> BoxStream<'static, MounterMessage>;
+    /// Mounts the server or share at `uri`. Says whether it worked.
+    fn connect(&self, uri: String) -> BoxFuture<'static, bool>;
+    /// Mounts a volume; the result also arrives from [`Mounter::watch`].
+    fn attach(&self, item: MounterItem) -> BoxFuture<'static, ()>;
+    /// Unmounts or ejects.
+    fn detach(&self, item: MounterItem);
     fn items(&self, sizes: IconSizes) -> Option<MounterItems>;
     //TODO: send result
     fn mount(&self, item: MounterItem) -> Task<()>;
@@ -124,6 +134,8 @@ pub trait Mounter: Send + Sync {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MounterKey(pub &'static str);
+/// Where the answer to a password question goes. Dropping it gives up.
+pub type AuthReply = tokio::sync::mpsc::Sender<MounterAuth>;
 pub type MounterMap = BTreeMap<MounterKey, Box<dyn Mounter>>;
 pub type Mounters = Arc<MounterMap>;
 

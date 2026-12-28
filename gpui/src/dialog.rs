@@ -9,6 +9,7 @@ use cosmic_files::{
     archive::ArchiveType,
     format_size,
     mime_app::Mime,
+    mounter::{AuthReply, MounterAuth},
     operation::{Operation, ReplaceRequest, ReplaceResult},
 };
 use cosmic_gpui::{
@@ -112,6 +113,22 @@ pub enum Question {
         request: ReplaceRequest,
         all: bool,
     },
+    NetworkDrive {
+        input: Entity<TextInput>,
+        _submitted: Subscription,
+    },
+    /// A drive or server wants to know who is asking.
+    MountAuth {
+        message: String,
+        username: Option<Entity<TextInput>>,
+        domain: Option<Entity<TextInput>>,
+        password: Option<Entity<TextInput>>,
+        remember: Option<bool>,
+        anonymous: Option<bool>,
+        /// Dropped, it gives the mount up.
+        reply: AuthReply,
+        _submitted: Vec<Subscription>,
+    },
 }
 
 impl Question {
@@ -185,6 +202,51 @@ impl Question {
         }
     }
 
+    pub fn network_drive(window: &mut Window, cx: &mut Context<Files>) -> Self {
+        let input =
+            cx.new(|cx| TextInput::new(text("enter-server-address"), cx).keep_text_on_escape());
+        let _submitted = submit_on_enter(&input, window, cx);
+        Self::NetworkDrive { input, _submitted }
+    }
+
+    pub fn mount_auth(
+        auth: MounterAuth,
+        reply: AuthReply,
+        window: &mut Window,
+        cx: &mut Context<Files>,
+    ) -> Self {
+        let mut submitted = Vec::new();
+        let mut field = |initial: Option<String>, label: &str, secret: bool| {
+            let initial = initial?;
+            let label = text(label);
+            let input = cx.new(|cx| {
+                let input = if secret {
+                    TextInput::password(label, cx)
+                } else {
+                    TextInput::new(label, cx)
+                };
+                let mut input = input.keep_text_on_escape();
+                input.set_text(&initial, cx);
+                input
+            });
+            submitted.push(submit_on_enter(&input, window, cx));
+            Some(input)
+        };
+        let username = field(auth.username_opt, "username", false);
+        let domain = field(auth.domain_opt, "domain", false);
+        let password = field(auth.password_opt, "password", true);
+        Self::MountAuth {
+            message: auth.message,
+            username,
+            domain,
+            password,
+            remember: auth.remember_opt,
+            anonymous: auth.anonymous_opt,
+            reply,
+            _submitted: submitted,
+        }
+    }
+
     /// The operation a yes would start, or why it cannot.
     pub fn operation(&self, cx: &gpui::App) -> Result<Option<Operation>, BadName> {
         Ok(match self {
@@ -253,6 +315,8 @@ impl Question {
                 })
             }
             Self::OpenWith { .. }
+            | Self::NetworkDrive { .. }
+            | Self::MountAuth { .. }
             | Self::Properties(_)
             | Self::Overwrite(_)
             | Self::Replace { .. } => None,
@@ -262,7 +326,19 @@ impl Question {
     /// Where the keys should go while this is open.
     pub fn focus_handle(&self, fallback: &FocusHandle, cx: &gpui::App) -> FocusHandle {
         match self {
-            Self::Name { input, .. } | Self::Password { input, .. } => input.focus_handle(cx),
+            Self::Name { input, .. }
+            | Self::Password { input, .. }
+            | Self::NetworkDrive { input, .. } => input.focus_handle(cx),
+            Self::MountAuth {
+                username,
+                domain,
+                password,
+                ..
+            } => [username, domain, password]
+                .into_iter()
+                .flatten()
+                .next()
+                .map_or_else(|| fallback.clone(), |input| input.focus_handle(cx)),
             Self::Compress { name, .. } => name.focus_handle(cx),
             _ => fallback.clone(),
         }
@@ -437,6 +513,73 @@ impl Question {
                     .child(body(text("replace-warning")));
                 buttons.push(
                     confirm(text("replace"), ButtonKind::Destructive, false)
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::NetworkDrive { input, .. } => {
+                let empty = input.read(cx).text().trim().is_empty();
+                content = content
+                    .child(title4(text("add-network-drive")))
+                    .child(input.clone())
+                    .child(caption(text("network-drive-description")))
+                    .child(
+                        // The translation holds a table, one "name,prefix" per line.
+                        div().flex().flex_col().children(
+                            text("network-drive-schemes")
+                                .lines()
+                                .filter_map(|line| line.split_once(','))
+                                .map(|(name, prefix)| {
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .gap(px(12.0))
+                                        .child(caption(name.to_owned()))
+                                        .child(caption(prefix.to_owned()))
+                                }),
+                        ),
+                    );
+                buttons.push(
+                    confirm(text("connect"), ButtonKind::Suggested, empty)
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::MountAuth {
+                message,
+                username,
+                domain,
+                password,
+                remember,
+                anonymous,
+                ..
+            } => {
+                content = content.child(body(message.clone()));
+                if *anonymous == Some(true) {
+                    // Nothing else to fill in.
+                } else {
+                    content = content
+                        .children(username.clone())
+                        .children(domain.clone())
+                        .children(password.clone());
+                }
+                let option = |id: &'static str, label: &str, on: bool| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(switch(id, on, cx).on_click(
+                            cx.listener(move |files, _, _, cx| files.toggle_auth(id, cx)),
+                        ))
+                        .child(body(text(label)))
+                };
+                let options = [
+                    anonymous.map(|on| option("anonymous", "connect-anonymously", on)),
+                    remember.map(|on| option("remember", "remember-password", on)),
+                ];
+                content = content.children(options.into_iter().flatten());
+                buttons.push(
+                    confirm(text("connect"), ButtonKind::Suggested, false)
                         .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
                         .into_any_element(),
                 );

@@ -7,6 +7,7 @@ pub mod chooser;
 mod desktop;
 mod dialog;
 mod dnd;
+mod drives;
 mod grid;
 mod ops;
 mod places;

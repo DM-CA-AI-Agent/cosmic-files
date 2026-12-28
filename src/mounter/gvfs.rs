@@ -1,4 +1,6 @@
-use cosmic::iced::futures::SinkExt;
+use cosmic::iced::futures::future::BoxFuture;
+use cosmic::iced::futures::stream::{self as streams, BoxStream};
+use cosmic::iced::futures::{FutureExt, SinkExt, StreamExt};
 use cosmic::iced::{Subscription, stream};
 use cosmic::{Task, widget};
 use gio::glib;
@@ -674,6 +676,35 @@ impl Gvfs {
     }
 }
 
+fn watch(
+    command_tx: mpsc::UnboundedSender<Cmd>,
+    event_rx: Arc<crate::channel::Receiver<Event>>,
+) -> BoxStream<'static, MounterMessage> {
+    command_tx.send(Cmd::Rescan).unwrap();
+    streams::unfold(
+        (command_tx, event_rx),
+        |(command_tx, event_rx)| async move {
+            loop {
+                let message = match event_rx.recv().await? {
+                    Event::Changed => {
+                        command_tx.send(Cmd::Rescan).unwrap();
+                        continue;
+                    }
+                    Event::Items(items) => MounterMessage::Items(items),
+                    Event::MountResult(item, res) => MounterMessage::MountResult(item, res),
+                    Event::NetworkAuth(uri, auth, auth_tx) => {
+                        MounterMessage::NetworkAuth(uri, auth, auth_tx)
+                    }
+                    Event::NetworkResult(uri, res) => MounterMessage::NetworkResult(uri, res),
+                    Event::TrashChanged => MounterMessage::TrashChanged,
+                };
+                return Some((message, (command_tx, event_rx)));
+            }
+        },
+    )
+    .boxed()
+}
+
 impl Mounter for Gvfs {
     fn items(&self, sizes: IconSizes) -> Option<MounterItems> {
         let (items_tx, mut items_rx) = mpsc::channel(1);
@@ -681,33 +712,16 @@ impl Mounter for Gvfs {
         items_rx.blocking_recv()
     }
 
-    fn mount(&self, item: MounterItem) -> Task<()> {
-        let command_tx = self.command_tx.clone();
-        Task::perform(
-            async move {
-                let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-                command_tx.send(Cmd::Mount(item, res_tx)).unwrap();
-                res_rx.await
-            },
-            |x| {
-                if let Err(err) = x {
-                    log::error!("{err:?}");
-                }
-            },
-        )
+    fn watch(&self) -> BoxStream<'static, MounterMessage> {
+        watch(self.command_tx.clone(), self.event_rx.clone())
     }
 
-    fn network_drive(&self, uri: String) -> Task<bool> {
+    fn connect(&self, uri: String) -> BoxFuture<'static, bool> {
         let command_tx = self.command_tx.clone();
-        Task::perform(
-            async move {
-                let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-
-                command_tx.send(Cmd::NetworkDrive(uri, res_tx)).unwrap();
-                res_rx.await
-            },
-            |result| match result {
+        async move {
+            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+            command_tx.send(Cmd::NetworkDrive(uri, res_tx)).unwrap();
+            match res_rx.await {
                 Ok(Ok(())) => true,
                 Ok(Err(err)) => {
                     log::error!("{err:?}");
@@ -717,8 +731,33 @@ impl Mounter for Gvfs {
                     log::error!("{err:?}");
                     false
                 }
-            },
-        )
+            }
+        }
+        .boxed()
+    }
+
+    fn attach(&self, item: MounterItem) -> BoxFuture<'static, ()> {
+        let command_tx = self.command_tx.clone();
+        async move {
+            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+            command_tx.send(Cmd::Mount(item, res_tx)).unwrap();
+            if let Err(err) = res_rx.await {
+                log::error!("{err:?}");
+            }
+        }
+        .boxed()
+    }
+
+    fn detach(&self, item: MounterItem) {
+        self.command_tx.send(Cmd::Unmount(item)).unwrap();
+    }
+
+    fn mount(&self, item: MounterItem) -> Task<()> {
+        Task::future(self.attach(item))
+    }
+
+    fn network_drive(&self, uri: String) -> Task<bool> {
+        Task::future(self.connect(uri))
     }
 
     fn network_scan(&self, uri: &str, sizes: IconSizes) -> Option<Result<Vec<Item>, String>> {
@@ -745,56 +784,26 @@ impl Mounter for Gvfs {
     }
 
     fn subscription(&self) -> Subscription<MounterMessage> {
-        let command_tx = self.command_tx.clone();
-        let event_rx = self.event_rx.clone();
-        struct Wrapper {
-            command_tx: mpsc::UnboundedSender<Cmd>,
-            event_rx: Arc<crate::channel::Receiver<Event>>,
-        }
+        struct Wrapper(
+            mpsc::UnboundedSender<Cmd>,
+            Arc<crate::channel::Receiver<Event>>,
+        );
         impl Hash for Wrapper {
             fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
                 TypeId::of::<Self>().hash(state);
             }
         }
         Subscription::run_with(
-            Wrapper {
-                command_tx,
-                event_rx,
-            },
-            |Wrapper {
-                 command_tx,
-                 event_rx,
-             }| {
-                let command_tx = command_tx.clone();
-                let event_rx = event_rx.clone();
+            Wrapper(self.command_tx.clone(), self.event_rx.clone()),
+            |Wrapper(command_tx, event_rx)| {
+                let mut events = watch(command_tx.clone(), event_rx.clone());
                 stream::channel(
                     1,
                     move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
                         MounterMessage,
                     >| async move {
-                        command_tx.send(Cmd::Rescan).unwrap();
-                        while let Some(event) = event_rx.recv().await {
-                            match event {
-                                Event::Changed => command_tx.send(Cmd::Rescan).unwrap(),
-                                Event::Items(items) => {
-                                    output.send(MounterMessage::Items(items)).await.unwrap();
-                                }
-                                Event::MountResult(item, res) => output
-                                    .send(MounterMessage::MountResult(item, res))
-                                    .await
-                                    .unwrap(),
-                                Event::NetworkAuth(uri, auth, auth_tx) => output
-                                    .send(MounterMessage::NetworkAuth(uri, auth, auth_tx))
-                                    .await
-                                    .unwrap(),
-                                Event::NetworkResult(uri, res) => output
-                                    .send(MounterMessage::NetworkResult(uri, res))
-                                    .await
-                                    .unwrap(),
-                                Event::TrashChanged => {
-                                    output.send(MounterMessage::TrashChanged).await.unwrap()
-                                }
-                            }
+                        while let Some(message) = events.next().await {
+                            output.send(message).await.unwrap();
                         }
                         pending().await
                     },

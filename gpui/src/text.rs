@@ -34,6 +34,7 @@ mod tests {
             include_str!("window.rs"),
             include_str!("dialog.rs"),
             include_str!("rules.rs"),
+            include_str!("drives.rs"),
         ];
         // Every literal handed to the functions above, so a new one cannot be missed.
         let ids = sources.iter().flat_map(|source| {
