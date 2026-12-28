@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use cosmic_files::{
+    config::Config,
     dialog::{DialogChoice, DialogKind},
     item::folder_name,
     location::{Location, SearchLocation},
+    mime_app::{Mime, MimeAppCache},
     operation::{
         Controller, Operation, OperationErrorType, OperationSelection, ReplaceRequest,
         ReplaceResult,
     },
+    tab::View,
 };
 use cosmic_gpui::{
     Button, ButtonKind, Column, MenuEntry, MenuState, NavItem, Table, TextInput, TextInputEvent,
@@ -28,10 +36,12 @@ use crate::{
     chooser::{ChooserSettings, Outcome, Selection, matcher, outcome, plain_label},
     dialog::{Naming, Question},
     ops::{Event, Runner},
+    places::{is_favorite, places, toggle_favorite},
     rules::goes_into_itself,
     scan::scan,
     search::search,
     text::{label, text},
+    thumbs::{Thumbnails, thumbnail, wants_thumbnail},
     watch::{Watch, watch},
 };
 
@@ -64,11 +74,21 @@ actions!(
         PasteFiles,
         RestoreFromTrash,
         EmptyTrash,
-        Find
+        Find,
+        ListView,
+        GridView,
+        SelectLeft,
+        SelectRight,
+        ExtendLeft,
+        ExtendRight,
+        OpenWith,
+        ToggleFavorite
     ]
 );
 
 const CONTEXT: &str = "Files";
+/// The width of the sidebar.
+const SIDEBAR: f32 = 200.0;
 /// The extra column of search results.
 const FOLDER: usize = 4;
 
@@ -100,30 +120,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", CutFiles, context),
         KeyBinding::new("ctrl-v", PasteFiles, context),
         KeyBinding::new("ctrl-f", Find, context),
+        KeyBinding::new("ctrl-1", ListView, context),
+        KeyBinding::new("ctrl-2", GridView, context),
+        KeyBinding::new("left", SelectLeft, context),
+        KeyBinding::new("right", SelectRight, context),
+        KeyBinding::new("shift-left", ExtendLeft, context),
+        KeyBinding::new("shift-right", ExtendRight, context),
     ]);
-}
-
-/// The sidebar: a label and where it leads.
-fn places() -> Vec<(SharedString, Location)> {
-    let home = dirs::home_dir();
-    let folders = [
-        dirs::document_dir(),
-        dirs::download_dir(),
-        dirs::audio_dir(),
-        dirs::picture_dir(),
-        dirs::video_dir(),
-    ]
-    .into_iter()
-    .flatten()
-    // An unset XDG directory is reported as the home folder itself.
-    .filter(|path| Some(path) != home.as_ref());
-    let mut places = vec![Location::Recents];
-    places.extend(home.iter().cloned().chain(folders).map(Location::Path));
-    places.push(Location::Trash);
-    places
-        .into_iter()
-        .map(|place| (title(&place), place))
-        .collect()
 }
 
 fn title(location: &Location) -> SharedString {
@@ -171,12 +174,12 @@ struct Chooser {
 }
 
 pub struct Files {
-    browser: Browser,
+    pub(crate) browser: Browser,
     /// The rows as last arranged, shared with the table's callbacks.
-    shown: Arc<[Row]>,
+    pub(crate) shown: Arc<[Row]>,
     focus: FocusHandle,
     dialog_focus: FocusHandle,
-    scroll: UniformListScrollHandle,
+    pub(crate) scroll: UniformListScrollHandle,
     error: Option<SharedString>,
     /// `None` when the operation thread could not be started.
     runner: Option<Runner>,
@@ -189,6 +192,15 @@ pub struct Files {
     menu: Entity<MenuState>,
     chooser: Option<Chooser>,
     search: Option<Search>,
+    config: Config,
+    view: View,
+    /// How many columns the grid had when last drawn.
+    pub(crate) columns: usize,
+    /// Makes thumbnails for what is listed. Replacing it stops the last one.
+    thumbnails: Option<Task<()>>,
+    pub(crate) pictures: Arc<Thumbnails>,
+    /// Read the first time it is needed.
+    apps: Option<MimeAppCache>,
     /// The folder being watched, and the task that reloads when it changes.
     watching: Option<(PathBuf, Watch, Task<()>)>,
 }
@@ -214,8 +226,11 @@ impl Files {
             })
             .unwrap_or(true)
         });
+        let config = Config::load().1;
+        let mut browser = Browser::new(location);
+        browser.show_hidden = config.tab.show_hidden;
         let mut files = Self {
-            browser: Browser::new(location),
+            browser,
             shown: Arc::from([]),
             focus,
             dialog_focus: cx.focus_handle(),
@@ -230,6 +245,12 @@ impl Files {
             menu,
             chooser: None,
             search: None,
+            view: config.tab.view,
+            config,
+            columns: 1,
+            thumbnails: None,
+            pictures: Arc::default(),
+            apps: None,
             watching: None,
         };
         files.load(window, cx);
@@ -410,8 +431,9 @@ impl Files {
             let _ = this.update(cx, |this, cx| {
                 if this.browser.loaded(generation, rows) {
                     this.refresh(cx);
+                    this.make_thumbnails(cx);
                     if let Some(cursor) = this.browser.cursor() {
-                        this.scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
+                        this.reveal(cursor);
                     }
                 }
             });
@@ -525,6 +547,7 @@ impl Files {
             }
             let _ = this.update(cx, |this, cx| {
                 this.browser.finish_results(generation);
+                this.make_thumbnails(cx);
                 cx.notify();
             });
         });
@@ -533,7 +556,7 @@ impl Files {
         }
     }
 
-    fn open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.browser.row(index) else {
             return;
         };
@@ -582,13 +605,28 @@ impl Files {
         }
     }
 
+    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.browser.toggle_hidden();
+        let show = self.browser.show_hidden;
+        self.config = Config::update(|config| config.tab.show_hidden = show);
+        self.refresh(cx);
+    }
+
+    fn reveal(&self, index: usize) {
+        let line = match self.view {
+            View::List => index,
+            View::Grid => index / self.columns,
+        };
+        self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+    }
+
     fn move_selection(
         &mut self,
         to: impl FnOnce(&mut Browser) -> Option<usize>,
         cx: &mut Context<Self>,
     ) {
         if let Some(index) = to(&mut self.browser) {
-            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+            self.reveal(index);
             cx.notify();
         }
     }
@@ -903,7 +941,150 @@ impl Files {
         self.start(operation, window, cx);
     }
 
-    fn open_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn row_step(&self) -> isize {
+        match self.view {
+            View::List => 1,
+            View::Grid => self.columns as isize,
+        }
+    }
+
+    fn step(&mut self, by: isize, extend: bool, cx: &mut Context<Self>) {
+        self.move_selection(|browser| browser.step(by, extend), cx);
+    }
+
+    /// Left and right mean something only in the grid.
+    fn step_across(&mut self, by: isize, extend: bool, cx: &mut Context<Self>) {
+        if self.view == View::Grid {
+            self.step(by, extend, cx);
+        }
+    }
+
+    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        self.config = Config::update(|config| config.tab.view = view);
+        self.scroll = UniformListScrollHandle::new();
+        cx.notify();
+    }
+
+    /// The folder a sidebar command is about: the one selected, else the one shown.
+    fn sidebar_target(&self) -> Option<PathBuf> {
+        let mut selected = self.browser.selection();
+        match (selected.next(), selected.next()) {
+            (Some(row), None) if row.is_dir => row.path.clone(),
+            (None, _) => self.folder(),
+            _ => None,
+        }
+    }
+
+    fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.sidebar_target() {
+            self.config = Config::update(|config| toggle_favorite(&mut config.favorites, path));
+            cx.notify();
+        }
+    }
+
+    /// The one selected file and its type, if that is what is selected.
+    fn selected_file(&self) -> Option<(PathBuf, Mime)> {
+        let mut selected = self.browser.selection();
+        let (row, None) = (selected.next()?, selected.next()) else {
+            return None;
+        };
+        if row.is_dir {
+            return None;
+        }
+        Some((row.path.clone()?, row.mime.parse().ok()?))
+    }
+
+    fn open_with(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, mime)) = self.selected_file() else {
+            return;
+        };
+        let apps: Vec<(String, String)> = self
+            .apps
+            .get_or_insert_with(MimeAppCache::new)
+            .get_apps_for_mime(&mime, true)
+            .into_iter()
+            .filter(|(app, _)| app.exec.is_some())
+            .map(|(app, _)| (app.id.clone(), app.name.clone()))
+            .collect();
+        let question = Question::OpenWith {
+            path,
+            mime,
+            apps,
+            always: false,
+        };
+        self.ask(question, window, cx);
+    }
+
+    pub fn open_with_app(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Question::OpenWith {
+            path, mime, always, ..
+        }) = &self.question
+        else {
+            return;
+        };
+        let (path, mime, always) = (path.clone(), mime.clone(), *always);
+        let Some(apps) = &mut self.apps else {
+            return;
+        };
+        let commands = apps
+            .apps()
+            .iter()
+            .find(|app| app.id == id)
+            .and_then(|app| app.command(&[&path]));
+        if always {
+            apps.set_default(mime, id.to_owned());
+        }
+        self.next_question(window, cx);
+        for mut command in commands.into_iter().flatten() {
+            if let Err(error) = cosmic_files::spawn_detached::spawn_detached(&mut command) {
+                self.error = Some(format!("{}: {error}", path.display()).into());
+            }
+        }
+    }
+
+    pub fn toggle_always(&mut self, cx: &mut Context<Self>) {
+        if let Some(Question::OpenWith { always, .. }) = &mut self.question {
+            *always = !*always;
+            cx.notify();
+        }
+    }
+
+    /// Makes pictures for the listed files that can have one, one at a time.
+    fn make_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let wanted: Vec<(PathBuf, Option<SystemTime>, String)> = self
+            .browser
+            .all()
+            .iter()
+            .filter(|row| !row.is_dir && wants_thumbnail(&row.mime) && self.pictures.is_stale(row))
+            .filter_map(|row| Some((row.path.clone()?, row.modified, row.mime.clone())))
+            .collect();
+        self.thumbnails = (!wanted.is_empty()).then(|| {
+            cx.spawn(async move |this, cx| {
+                for (path, modified, mime) in wanted {
+                    let source = path.clone();
+                    let made = cx
+                        .background_executor()
+                        .spawn(async move { thumbnail(&source, &mime) })
+                        .await;
+                    let updated = this.update(cx, |this, cx| {
+                        Arc::make_mut(&mut this.pictures).insert(path, modified, made);
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+    }
+
+    pub(crate) fn open_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus, cx);
         self.menu
             .update(cx, |menu, cx| menu.open_at(position, window, cx));
@@ -930,6 +1111,10 @@ impl Files {
         }
         if count > 0 {
             entries.push(MenuEntry::new(label("open"), Open));
+            // A file chooser picks files; it does not launch them.
+            if self.chooser.is_none() && self.selected_file().is_some() {
+                entries.push(MenuEntry::new(label("open-with"), OpenWith));
+            }
             entries.push(MenuEntry::Divider);
             entries.push(MenuEntry::new(label("cut"), CutFiles));
             entries.push(MenuEntry::new(label("copy"), CopyFiles));
@@ -952,12 +1137,36 @@ impl Files {
             entries.push(MenuEntry::new(label("new-folder"), NewFolder));
             entries.push(MenuEntry::new(label("new-file"), NewFile));
         }
+        if let Some(target) = self.sidebar_target() {
+            let id = if is_favorite(&self.config, &target) {
+                "remove-from-sidebar"
+            } else {
+                "add-to-sidebar"
+            };
+            entries.push(MenuEntry::new(label(id), ToggleFavorite));
+        }
+        entries.push(MenuEntry::Divider);
+        entries.push(MenuEntry::new(label("list-view"), ListView).checked(self.view == View::List));
+        entries.push(MenuEntry::new(label("grid-view"), GridView).checked(self.view == View::Grid));
         entries.push(MenuEntry::new(label("select-all"), SelectAll));
         entries.push(
             MenuEntry::new(label("show-hidden-files"), ToggleHidden)
                 .checked(self.browser.show_hidden),
         );
         entries
+    }
+
+    /// A left click on a row or tile.
+    pub(crate) fn clicked(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let held = window.modifiers();
+        self.browser.click(row, held.secondary(cx), held.shift);
+        self.name_from(row, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn sidebar_width(&self) -> f32 {
+        // The content's right padding is taken too.
+        SIDEBAR + 8.0
     }
 
     fn name_from(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -1086,6 +1295,7 @@ impl Files {
         let marked: std::collections::HashSet<usize> = (0..self.shown.len())
             .filter(|&i| self.browser.is_selected(i))
             .collect();
+        let pictures = self.pictures.clone();
         Table::new(
             "files",
             columns,
@@ -1103,16 +1313,14 @@ impl Files {
                 }
             },
         )
-        .icon(move |row| icons.get(row).and_then(|row| row.icon.clone()))
+        .icon(move |row| {
+            let row = icons.get(row)?;
+            pictures.get(row).or_else(|| row.icon.clone())
+        })
         .highlight(move |row| marked.contains(&row))
         .track_scroll(&self.scroll)
         .on_select(move |row, window, cx| {
-            let held = window.modifiers();
-            select.update(cx, |files, cx| {
-                files.browser.click(row, held.secondary(cx), held.shift);
-                files.name_from(row, cx);
-                cx.notify();
-            });
+            select.update(cx, |files, cx| files.clicked(row, window, cx));
         })
         .on_context(move |row, position, window, cx| {
             menu.update(cx, |files, cx| {
@@ -1167,8 +1375,7 @@ impl Render for Files {
             .child(
                 icon_button("hidden", "view-reveal-symbolic", ".*", cx).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.browser.toggle_hidden();
-                        this.refresh(cx);
+                        this.toggle_hidden(cx);
                     },
                 )),
             )
@@ -1178,8 +1385,9 @@ impl Render for Files {
             );
 
         let mut sidebar = Vec::new();
-        for (index, (label, place)) in places().into_iter().enumerate() {
-            let item = NavItem::new(("place", index), label)
+        for (index, entry) in places(&self.config).into_iter().enumerate() {
+            let place = entry.location;
+            let item = NavItem::new(("place", index), entry.label)
                 .active(place == location)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.go_to(place.clone(), window, cx)),
@@ -1188,7 +1396,10 @@ impl Render for Files {
         }
 
         let content = if !self.shown.is_empty() {
-            self.table(cx).into_any_element()
+            match self.view {
+                View::List => self.table(cx).into_any_element(),
+                View::Grid => self.grid(window, cx),
+            }
         } else {
             div()
                 .flex()
@@ -1270,7 +1481,7 @@ impl Render for Files {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(200.0))
+                            .w(px(SIDEBAR))
                             .flex_shrink_0()
                             .p(px(8.0))
                             .child(scroll("places", div().flex().flex_col().children(sidebar))),
@@ -1321,18 +1532,26 @@ impl Files {
                 }))
             };
         }
-        let div = on!(div, SelectNext, |f, _, cx| f
-            .move_selection(|b| b.step(1, false), cx));
-        let div = on!(div, SelectPrevious, |f, _, cx| f
-            .move_selection(|b| b.step(-1, false), cx));
+        let div = on!(div, SelectNext, |f, _, cx| f.step(f.row_step(), false, cx));
+        let div = on!(div, SelectPrevious, |f, _, cx| f.step(
+            -f.row_step(),
+            false,
+            cx
+        ));
+        let div = on!(div, SelectRight, |f, _, cx| f.step_across(1, false, cx));
+        let div = on!(div, SelectLeft, |f, _, cx| f.step_across(-1, false, cx));
+        let div = on!(div, ExtendRight, |f, _, cx| f.step_across(1, true, cx));
+        let div = on!(div, ExtendLeft, |f, _, cx| f.step_across(-1, true, cx));
         let div = on!(div, SelectFirst, |f, _, cx| f
             .move_selection(|b| b.select_first(false), cx));
         let div = on!(div, SelectLast, |f, _, cx| f
             .move_selection(|b| b.select_last(false), cx));
-        let div = on!(div, ExtendNext, |f, _, cx| f
-            .move_selection(|b| b.step(1, true), cx));
-        let div = on!(div, ExtendPrevious, |f, _, cx| f
-            .move_selection(|b| b.step(-1, true), cx));
+        let div = on!(div, ExtendNext, |f, _, cx| f.step(f.row_step(), true, cx));
+        let div = on!(div, ExtendPrevious, |f, _, cx| f.step(
+            -f.row_step(),
+            true,
+            cx
+        ));
         let div = on!(div, ExtendFirst, |f, _, cx| f
             .move_selection(|b| b.select_first(true), cx));
         let div = on!(div, ExtendLast, |f, _, cx| f
@@ -1358,8 +1577,7 @@ impl Files {
         let div = on!(div, Forward, |f, window, cx| f.forward(window, cx));
         let div = on!(div, Reload, |f, window, cx| f.load(window, cx));
         let div = on!(div, ToggleHidden, |f, _, cx| {
-            f.browser.toggle_hidden();
-            f.refresh(cx);
+            f.toggle_hidden(cx);
         });
         let div = on!(div, NewFolder, |f, window, cx| f.new_named(
             Naming::NewFolder,
@@ -1381,6 +1599,10 @@ impl Files {
         let div = on!(div, PasteFiles, |f, window, cx| f.paste(window, cx));
         let div = on!(div, RestoreFromTrash, |f, window, cx| f.restore(window, cx));
         let div = on!(div, Find, |f, window, cx| f.find(window, cx));
+        let div = on!(div, ListView, |f, _, cx| f.set_view(View::List, cx));
+        let div = on!(div, GridView, |f, _, cx| f.set_view(View::Grid, cx));
+        let div = on!(div, OpenWith, |f, window, cx| f.open_with(window, cx));
+        let div = on!(div, ToggleFavorite, |f, _, cx| f.toggle_favorite(cx));
         on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
     }
 }

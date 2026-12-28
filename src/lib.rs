@@ -28,13 +28,13 @@ pub(crate) mod load_image;
 pub mod localize;
 pub mod location;
 mod menu;
-mod mime_app;
+pub mod mime_app;
 pub mod mime_icon;
 mod mounter;
 mod mouse_area;
 pub mod operation;
 pub mod scan;
-mod spawn_detached;
+pub mod spawn_detached;
 pub mod tab;
 #[cfg(test)]
 mod test_utils;

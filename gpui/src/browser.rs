@@ -206,6 +206,11 @@ impl Browser {
         }
     }
 
+    /// Every row, shown or not.
+    pub fn all(&self) -> &[Row] {
+        &self.all
+    }
+
     /// Selects `paths` when the scan that is coming has found them.
     pub fn select_after_load(&mut self, paths: Vec<PathBuf>) {
         self.wanted = paths;

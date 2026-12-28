@@ -214,6 +214,21 @@ pub struct Config {
 }
 
 impl Config {
+    /// Changes the stored settings, for front ends that have no handle on them.
+    /// Returns the settings as they now are.
+    pub fn update(change: impl FnOnce(&mut Self)) -> Self {
+        let (handler, mut config) = Self::load();
+        let before = config.clone();
+        change(&mut config);
+        if let Some(handler) = handler
+            && config != before
+            && let Err(err) = config.write_entry(&handler)
+        {
+            log::error!("failed to save settings: {err}");
+        }
+        config
+    }
+
     pub fn load() -> (Option<cosmic_config::Config>, Self) {
         match cosmic_config::Config::new(App::APP_ID, CONFIG_VERSION) {
             Ok(config_handler) => {

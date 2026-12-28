@@ -6,10 +6,12 @@ use std::path::PathBuf;
 
 use cosmic_files::{
     TrashItem, format_size,
+    mime_app::Mime,
     operation::{Operation, ReplaceRequest, ReplaceResult},
 };
 use cosmic_gpui::{
-    Button, ButtonKind, CosmicTheme, TextInput, TextInputEvent, body, caption, card, switch, title4,
+    Button, ButtonKind, CosmicTheme, NavItem, TextInput, TextInputEvent, body, caption, card,
+    scroll, switch, title4,
 };
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, SharedString,
@@ -46,6 +48,13 @@ pub enum Question {
     Delete(Vec<PathBuf>),
     DeleteFromTrash(Vec<TrashItem>),
     EmptyTrash,
+    OpenWith {
+        path: PathBuf,
+        mime: Mime,
+        /// Ids and names, the best first.
+        apps: Vec<(String, String)>,
+        always: bool,
+    },
     /// A file chooser is about to save over this file.
     Overwrite(PathBuf),
     Replace {
@@ -120,7 +129,7 @@ impl Question {
                 items: items.clone(),
             }),
             Self::EmptyTrash => Some(Operation::EmptyTrash),
-            Self::Overwrite(_) | Self::Replace { .. } => None,
+            Self::OpenWith { .. } | Self::Overwrite(_) | Self::Replace { .. } => None,
         })
     }
 
@@ -196,6 +205,39 @@ impl Question {
                         .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
                         .into_any_element(),
                 );
+            }
+            Self::OpenWith {
+                path, apps, always, ..
+            } => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let choices = apps.iter().map(|(id, name)| {
+                    let id = id.clone();
+                    NavItem::new(SharedString::from(id.clone()), name.clone()).on_click(
+                        cx.listener(move |files, _, window, cx| {
+                            files.open_with_app(&id, window, cx)
+                        }),
+                    )
+                });
+                content =
+                    content
+                        .child(title4(text_with("open-with-title", "name", &name)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .h(px(280.0))
+                                .child(scroll("apps", div().flex().flex_col().children(choices))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(switch("always", *always, cx).on_click(
+                                    cx.listener(|files, _, _, cx| files.toggle_always(cx)),
+                                ))
+                                .child(body(text("always-use"))),
+                        );
             }
             Self::Overwrite(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();

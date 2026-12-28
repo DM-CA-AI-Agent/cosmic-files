@@ -5,11 +5,14 @@
 mod browser;
 pub mod chooser;
 mod dialog;
+mod grid;
 mod ops;
+mod places;
 mod rules;
 mod scan;
 mod search;
 mod text;
+mod thumbs;
 mod watch;
 mod window;
 
