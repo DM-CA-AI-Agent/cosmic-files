@@ -46,6 +46,8 @@ pub enum Question {
     Delete(Vec<PathBuf>),
     DeleteFromTrash(Vec<TrashItem>),
     EmptyTrash,
+    /// A file chooser is about to save over this file.
+    Overwrite(PathBuf),
     Replace {
         request: ReplaceRequest,
         all: bool,
@@ -118,7 +120,7 @@ impl Question {
                 items: items.clone(),
             }),
             Self::EmptyTrash => Some(Operation::EmptyTrash),
-            Self::Replace { .. } => None,
+            Self::Overwrite(_) | Self::Replace { .. } => None,
         })
     }
 
@@ -191,6 +193,17 @@ impl Question {
                 content = content.child(title4(title)).child(body(warning));
                 buttons.push(
                     confirm(text("delete"), ButtonKind::Destructive, false)
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::Overwrite(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                content = content
+                    .child(title4(text_with("replace-title", "filename", &name)))
+                    .child(body(text("replace-warning")));
+                buttons.push(
+                    confirm(text("replace"), ButtonKind::Destructive, false)
                         .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
                         .into_any_element(),
                 );

@@ -60,6 +60,7 @@ fn row(item: &Item, location: &Location) -> Row {
         modified: item.metadata.modified(),
         modified_text: String::new(),
         icon,
+        mime: item.mime.essence_str().to_owned(),
         trash: match &item.metadata {
             ItemMetadata::Trash { entry, .. } => Some(entry.clone()),
             _ => None,

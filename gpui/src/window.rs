@@ -3,6 +3,7 @@
 use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
 use cosmic_files::{
+    dialog::{DialogChoice, DialogKind},
     item::folder_name,
     location::Location,
     operation::{
@@ -11,23 +12,26 @@ use cosmic_files::{
     },
 };
 use cosmic_gpui::{
-    Button, Column, MenuEntry, MenuState, NavItem, Table, caption, context_menu, header_bar,
-    icon_button, progress_bar, resize_edges, scroll, window_frame,
+    Button, ButtonKind, Column, MenuEntry, MenuState, NavItem, Table, TextInput, TextInputEvent,
+    caption, context_menu, header_bar, icon_button, progress_bar, resize_edges, scroll, switch,
+    window_frame,
 };
-use futures::StreamExt;
+use futures::{StreamExt, channel::oneshot};
 use gpui::{
-    App, ClipboardItem, ClipboardKind, Context, Entity, FocusHandle, IntoElement, KeyBinding,
-    MouseButton, Pixels, Point, Render, ScrollStrategy, SharedString, UniformListScrollHandle,
-    Window, actions, div, prelude::*, px,
+    App, ClipboardItem, ClipboardKind, Context, Entity, FocusHandle, Focusable, IntoElement,
+    KeyBinding, MouseButton, Pixels, Point, Render, ScrollStrategy, SharedString, Subscription,
+    Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
 };
 
 use crate::{
-    browser::{Browser, MODIFIED, Row, SIZE},
+    browser::{Browser, Keep, MODIFIED, Row, SIZE},
+    chooser::{ChooserSettings, Outcome, Selection, matcher, outcome, plain_label},
     dialog::{Naming, Question},
     ops::{Event, Runner},
     rules::goes_into_itself,
     scan::scan,
     text::{label, text},
+    watch::{Watch, watch},
 };
 
 actions!(
@@ -143,6 +147,16 @@ struct Clip {
     text: String,
 }
 
+/// The extra state of a window that is choosing files for someone.
+struct Chooser {
+    kind: DialogKind,
+    settings: ChooserSettings,
+    /// The name to save as.
+    name: Option<Entity<TextInput>>,
+    answer: Option<oneshot::Sender<Selection>>,
+    _name_events: Option<Subscription>,
+}
+
 pub struct Files {
     browser: Browser,
     /// The rows as last arranged, shared with the table's callbacks.
@@ -160,6 +174,9 @@ pub struct Files {
     waiting: VecDeque<Question>,
     clip: Option<Clip>,
     menu: Entity<MenuState>,
+    chooser: Option<Chooser>,
+    /// The folder being watched, and the task that reloads when it changes.
+    watching: Option<(PathBuf, Watch, Task<()>)>,
 }
 
 impl Files {
@@ -197,9 +214,157 @@ impl Files {
             waiting: VecDeque::new(),
             clip: None,
             menu,
+            chooser: None,
+            watching: None,
         };
         files.load(window, cx);
         files
+    }
+
+    pub(crate) fn chooser(
+        location: Location,
+        settings: ChooserSettings,
+        answer: oneshot::Sender<Selection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut files = Self::new(location, window, cx);
+        let kind = settings.kind.clone();
+        let (name, events) = match &kind {
+            DialogKind::SaveFile { filename } => {
+                let input = cx.new(|cx| {
+                    let mut input = TextInput::new(text("file-name"), cx).keep_text_on_escape();
+                    input.set_text(filename, cx);
+                    input
+                });
+                let events =
+                    cx.subscribe_in(&input, window, |files, _, event, window, cx| match event {
+                        TextInputEvent::Submitted => files.accept(window, cx),
+                        TextInputEvent::Changed => cx.notify(),
+                    });
+                window.focus(&input.focus_handle(cx), cx);
+                (Some(input), Some(events))
+            }
+            _ => (None, None),
+        };
+        files.chooser = Some(Chooser {
+            kind,
+            settings,
+            name,
+            answer: Some(answer),
+            _name_events: events,
+        });
+        files.apply_filter(cx);
+        files.load(window, cx);
+        files
+    }
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        let Some(chooser) = &self.chooser else {
+            return;
+        };
+        let settings = &chooser.settings;
+        let keep = settings
+            .filter
+            .and_then(|i| settings.filters.get(i))
+            .map(matcher);
+        // A folder chooser has no use for files.
+        let keep: Option<Keep> = if chooser.kind.is_dir() {
+            Some(Box::new(|row| row.is_dir))
+        } else {
+            keep
+        };
+        self.browser.set_filter(keep);
+        self.refresh(cx);
+    }
+
+    fn cycle_filter(&mut self, cx: &mut Context<Self>) {
+        if let Some(chooser) = &mut self.chooser
+            && !chooser.settings.filters.is_empty()
+        {
+            let count = chooser.settings.filters.len();
+            let next = chooser.settings.filter.map_or(0, |i| (i + 1) % count);
+            chooser.settings.filter = Some(next);
+            self.apply_filter(cx);
+        }
+    }
+
+    /// Ticks a box, or moves a list of options on by one.
+    fn change_choice(&mut self, index: usize, cx: &mut Context<Self>) {
+        let choice = self
+            .chooser
+            .as_mut()
+            .and_then(|chooser| chooser.settings.choices.get_mut(index));
+        match choice {
+            Some(DialogChoice::CheckBox { value, .. }) => *value = !*value,
+            Some(DialogChoice::ComboBox {
+                options, selected, ..
+            }) if !options.is_empty() => {
+                *selected = Some(selected.map_or(0, |i| (i + 1) % options.len()));
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn outcome(&self, cx: &App) -> Outcome {
+        let Some(chooser) = &self.chooser else {
+            return Outcome::Nothing;
+        };
+        let selected: Vec<&Row> = self.browser.selection().collect();
+        let name = chooser
+            .name
+            .as_ref()
+            .map_or("", |input| input.read(cx).text());
+        outcome(&chooser.kind, self.folder().as_deref(), &selected, name)
+    }
+
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        match self.outcome(cx) {
+            Outcome::Accept(paths) => self.finish_choosing(paths, window),
+            Outcome::Navigate(folder) => self.go_to(Location::Path(folder), window, cx),
+            Outcome::ConfirmReplace(path) => self.ask(Question::Overwrite(path), window, cx),
+            Outcome::Nothing => {}
+        }
+    }
+
+    pub(crate) fn finish_choosing(&mut self, paths: Vec<PathBuf>, window: &mut Window) {
+        if let Some(chooser) = &mut self.chooser
+            && let Some(answer) = chooser.answer.take()
+        {
+            // Nobody listening means the app gave up on the question.
+            let _ = answer.send(Selection {
+                paths,
+                filter: chooser.settings.filter,
+                choices: chooser.settings.choices.clone(),
+            });
+        }
+        window.remove_window();
+    }
+
+    /// Reloads when the folder shown changes on disk.
+    fn watch_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder();
+        if self.watching.as_ref().map(|(path, ..)| path) == folder.as_ref() {
+            return;
+        }
+        self.watching = folder.and_then(|folder| {
+            let (watching, mut changes) = watch(&folder)?;
+            let reload = cx.spawn_in(window, async move |this, cx| {
+                while changes.next().await.is_some() {
+                    if this
+                        .update_in(cx, |files, window, cx| files.load(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Some((folder, watching, reload))
+        });
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -213,7 +378,8 @@ impl Files {
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let generation = self.browser.start_loading();
         let location = self.browser.location().clone();
-        window.set_window_title(&title(&location));
+        window.set_window_title(&self.window_title());
+        self.watch_folder(window, cx);
         self.refresh(cx);
         cx.spawn(async move |this, cx| {
             let rows = cx
@@ -253,6 +419,8 @@ impl Files {
         };
         if row.is_dir {
             self.go_to(Location::Path(path), window, cx);
+        } else if self.chooser.is_some() {
+            self.accept(window, cx);
         } else {
             self.launch(&path, cx);
         }
@@ -268,6 +436,10 @@ impl Files {
 
     /// Opens what is selected: one folder, or every selected file.
     fn open_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chooser.is_some() {
+            self.accept(window, cx);
+            return;
+        }
         let rows: Vec<Row> = self.browser.selection().cloned().collect();
         match rows.as_slice() {
             [
@@ -329,7 +501,15 @@ impl Files {
         self.question = None;
         match self.waiting.pop_front() {
             Some(question) => self.ask(question, window, cx),
-            None => window.focus(&self.focus, cx),
+            None => {
+                // Back to the name being typed, when there is one.
+                let home = self
+                    .chooser
+                    .as_ref()
+                    .and_then(|chooser| chooser.name.as_ref())
+                    .map_or_else(|| self.focus.clone(), |input| input.focus_handle(cx));
+                window.focus(&home, cx);
+            }
         }
         cx.notify();
     }
@@ -347,8 +527,14 @@ impl Files {
         let Some(question) = &self.question else {
             return;
         };
-        if let Question::Replace { .. } = question {
-            return;
+        match question {
+            Question::Replace { .. } => return,
+            Question::Overwrite(path) => {
+                let path = path.clone();
+                self.finish_choosing(vec![path], window);
+                return;
+            }
+            _ => {}
         }
         // The disk may have changed since the button was drawn, so this checks again.
         let Ok(operation) = question.operation(cx) else {
@@ -651,6 +837,109 @@ impl Files {
         entries
     }
 
+    fn name_from(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(input) = self.chooser.as_ref().and_then(|c| c.name.clone()) else {
+            return;
+        };
+        if let Some(row) = self.browser.row(row).filter(|row| !row.is_dir) {
+            let name = row.name.clone();
+            input.update(cx, |input, cx| input.set_text(&name, cx));
+        }
+    }
+
+    fn window_title(&self) -> SharedString {
+        match &self.chooser {
+            Some(chooser) => chooser
+                .settings
+                .title
+                .as_deref()
+                .map_or_else(|| chooser.kind.title(), plain_label)
+                .into(),
+            None => title(self.browser.location()),
+        }
+    }
+
+    fn chooser_bar(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let chooser = self.chooser.as_ref()?;
+        let settings = &chooser.settings;
+        let choices = settings.choices.iter().enumerate().map(|(index, choice)| {
+            let change = cx.listener(move |files, _, _, cx| files.change_choice(index, cx));
+            match choice {
+                DialogChoice::CheckBox { label, value, .. } => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(switch(("choice", index), *value, cx).on_click(change))
+                    .child(plain_label(label))
+                    .into_any_element(),
+                DialogChoice::ComboBox {
+                    label,
+                    options,
+                    selected,
+                    ..
+                } => {
+                    let chosen = selected
+                        .and_then(|i| options.get(i))
+                        .map_or("\u{2014}", |option| option.label.as_str());
+                    Button::new(
+                        ("choice", index),
+                        format!("{}: {chosen}", plain_label(label)),
+                    )
+                    .tab_index(0)
+                    .on_click(change)
+                    .into_any_element()
+                }
+            }
+        });
+        let filter = settings
+            .filter
+            .and_then(|i| settings.filters.get(i))
+            .map(|filter| filter.label.clone())
+            .filter(|_| !chooser.kind.is_dir())
+            .map(|label| {
+                Button::new("filter", label)
+                    .tab_index(0)
+                    .on_click(cx.listener(|files, _, _, cx| files.cycle_filter(cx)))
+            });
+        let accept = settings
+            .accept_label
+            .as_deref()
+            .map_or_else(|| chooser.kind.accept_label(), plain_label);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .children(chooser.name.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .children(choices)
+                        .child(div().flex_1())
+                        .children(filter)
+                        .child(
+                            Button::new("chooser-cancel", text("cancel"))
+                                .tab_index(0)
+                                .on_click(|_, window, _| window.remove_window()),
+                        )
+                        .child(
+                            Button::new("chooser-accept", accept)
+                                .kind(ButtonKind::Suggested)
+                                .tab_index(0)
+                                .disabled(self.outcome(cx) == Outcome::Nothing)
+                                .on_click(
+                                    cx.listener(|files, _, window, cx| files.accept(window, cx)),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     fn table(&self, cx: &mut Context<Self>) -> Table {
         let columns = vec![
             Column::icon("", 40.0),
@@ -693,6 +982,7 @@ impl Files {
             let held = window.modifiers();
             select.update(cx, |files, cx| {
                 files.browser.click(row, held.secondary(cx), held.shift);
+                files.name_from(row, cx);
                 cx.notify();
             });
         })
@@ -827,7 +1117,13 @@ impl Render for Files {
             .track_focus(&self.focus);
         let browser = self
             .actions(browser, cx)
-            .child(header_bar(title(&location), navigation, tools, window, cx))
+            .child(header_bar(
+                self.window_title(),
+                navigation,
+                tools,
+                window,
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -859,7 +1155,8 @@ impl Render for Files {
                             .child(content),
                     ),
             )
-            .child(status);
+            .child(status)
+            .children(self.chooser_bar(cx));
 
         let dialog = self
             .question

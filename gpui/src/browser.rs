@@ -30,6 +30,7 @@ pub struct Row {
     pub modified: Option<SystemTime>,
     pub modified_text: String,
     pub icon: Option<PathBuf>,
+    pub mime: String,
     /// Set for the entries of the trash.
     pub trash: Option<TrashItem>,
 }
@@ -51,6 +52,9 @@ fn compare(a: &Row, b: &Row, sort: Sort) -> Ordering {
     b.is_dir.cmp(&a.is_dir).then(order)
 }
 
+/// Which rows to show.
+pub type Keep = Box<dyn Fn(&Row) -> bool>;
+
 pub struct Browser {
     history: Vec<Location>,
     position: usize,
@@ -59,6 +63,8 @@ pub struct Browser {
     visible: Vec<usize>,
     pub sort: Sort,
     pub show_hidden: bool,
+    /// Which rows a file chooser leaves out, on top of the hidden ones.
+    filter: Option<Keep>,
     selected: BTreeSet<usize>,
     /// Where a range selection started.
     anchor: Option<usize>,
@@ -83,6 +89,7 @@ impl Browser {
                 descending: false,
             },
             show_hidden: false,
+            filter: None,
             selected: BTreeSet::new(),
             anchor: None,
             cursor: None,
@@ -182,6 +189,7 @@ impl Browser {
     fn arrange(&mut self, selected: &HashSet<PathBuf>, cursor: Option<PathBuf>) {
         let mut visible: Vec<usize> = (0..self.all.len())
             .filter(|&i| self.show_hidden || !self.all[i].hidden)
+            .filter(|&i| self.filter.as_ref().is_none_or(|keep| keep(&self.all[i])))
             .collect();
         visible.sort_by(|&a, &b| compare(&self.all[a], &self.all[b], self.sort));
         self.visible = visible;
@@ -223,6 +231,11 @@ impl Browser {
 
     pub fn toggle_hidden(&mut self) {
         self.rearrange(|browser| browser.show_hidden = !browser.show_hidden);
+    }
+
+    /// Shows only the rows `keep` accepts.
+    pub fn set_filter(&mut self, keep: Option<Keep>) {
+        self.rearrange(|browser| browser.filter = keep);
     }
 
     pub fn len(&self) -> usize {
