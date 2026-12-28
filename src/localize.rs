@@ -94,3 +94,8 @@ pub fn localize() {
         eprintln!("Error while loading language for COSMIC Files {error}");
     }
 }
+
+/// The translation of a message without arguments, for front ends outside this crate.
+pub fn message(id: &str) -> Option<String> {
+    LANGUAGE_LOADER.has(id).then(|| LANGUAGE_LOADER.get(id))
+}

@@ -25,7 +25,7 @@ pub mod item;
 mod key_bind;
 pub(crate) mod large_image;
 pub(crate) mod load_image;
-mod localize;
+pub mod localize;
 pub mod location;
 mod menu;
 mod mime_app;
