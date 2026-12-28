@@ -1698,14 +1698,18 @@ dependencies = [
 name = "cosmic-files-gpui"
 version = "0.1.0"
 dependencies = [
+ "compio",
  "cosmic-files",
  "cosmic-gpui",
  "dirs 7.0.0",
  "env_logger",
+ "futures",
  "gpui",
  "gpui_platform",
  "log",
  "open",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

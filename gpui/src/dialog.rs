@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The questions the window asks, one at a time, over its content.
+
+use std::path::PathBuf;
+
+use cosmic_files::{
+    TrashItem, format_size,
+    operation::{Operation, ReplaceRequest, ReplaceResult},
+};
+use cosmic_gpui::{
+    Button, ButtonKind, CosmicTheme, TextInput, TextInputEvent, body, caption, card, switch, title4,
+};
+use gpui::{
+    AnyElement, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, SharedString,
+    Subscription, Window, actions, div, prelude::*, px,
+};
+
+use crate::{
+    rules::{BadName, new_path},
+    text::{text, text_with},
+    window::Files,
+};
+
+actions!(files_dialog, [Dismiss]);
+
+const CONTEXT: &str = "FilesDialog";
+
+pub fn bind_keys(cx: &mut gpui::App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(CONTEXT))]);
+}
+
+pub enum Naming {
+    NewFolder,
+    NewFile,
+    Rename { from: PathBuf },
+}
+
+pub enum Question {
+    Name {
+        naming: Naming,
+        folder: PathBuf,
+        input: Entity<TextInput>,
+        _submitted: Subscription,
+    },
+    Delete(Vec<PathBuf>),
+    DeleteFromTrash(Vec<TrashItem>),
+    EmptyTrash,
+    Replace {
+        request: ReplaceRequest,
+        all: bool,
+    },
+}
+
+impl Question {
+    /// A prompt for a name, with `initial` typed in already.
+    pub fn name(
+        naming: Naming,
+        folder: PathBuf,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Files>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            let label = match naming {
+                Naming::NewFolder => text("folder-name"),
+                Naming::NewFile => text("file-name"),
+                Naming::Rename { .. } => SharedString::default(),
+            };
+            let mut input = TextInput::new(label, cx).keep_text_on_escape();
+            input.set_text(initial, cx);
+            input
+        });
+        let submitted = cx.subscribe_in(&input, window, |files, _, event, window, cx| {
+            match event {
+                TextInputEvent::Submitted => files.confirm(window, cx),
+                // The message under the field follows what is typed.
+                TextInputEvent::Changed => cx.notify(),
+            }
+        });
+        Self::Name {
+            naming,
+            folder,
+            input,
+            _submitted: submitted,
+        }
+    }
+
+    /// The operation a yes would start, or why it cannot.
+    pub fn operation(&self, cx: &gpui::App) -> Result<Option<Operation>, BadName> {
+        Ok(match self {
+            Self::Name {
+                naming,
+                folder,
+                input,
+                ..
+            } => {
+                let name = input.read(cx).text();
+                if let Naming::Rename { from } = naming
+                    && from.file_name().is_some_and(|old| old == name)
+                {
+                    return Ok(None);
+                }
+                let path = new_path(folder, name)?;
+                Some(match naming {
+                    Naming::NewFolder => Operation::NewFolder { path },
+                    Naming::NewFile => Operation::NewFile { path },
+                    Naming::Rename { from } => Operation::Rename {
+                        from: from.clone(),
+                        to: path,
+                    },
+                })
+            }
+            Self::Delete(paths) => Some(Operation::PermanentlyDelete {
+                paths: paths.clone().into_boxed_slice(),
+            }),
+            Self::DeleteFromTrash(items) => Some(Operation::DeleteTrash {
+                items: items.clone(),
+            }),
+            Self::EmptyTrash => Some(Operation::EmptyTrash),
+            Self::Replace { .. } => None,
+        })
+    }
+
+    /// Where the keys should go while this is open.
+    pub fn focus_handle(&self, fallback: &FocusHandle, cx: &gpui::App) -> FocusHandle {
+        match self {
+            Self::Name { input, .. } => input.focus_handle(cx),
+            _ => fallback.clone(),
+        }
+    }
+
+    pub fn render(&self, focus: &FocusHandle, cx: &mut Context<Files>) -> AnyElement {
+        let cancel = Button::new("cancel", text("cancel"))
+            .tab_index(0)
+            .on_click(cx.listener(|files, _, window, cx| files.dismiss(window, cx)));
+        let confirm = |label: SharedString, kind: ButtonKind, disabled: bool| {
+            Button::new("confirm", label)
+                .kind(kind)
+                .tab_index(0)
+                .disabled(disabled)
+        };
+        let mut content = div().flex().flex_col().gap(px(12.0));
+        let mut buttons = vec![cancel.into_any_element()];
+        match self {
+            Self::Name { naming, input, .. } => {
+                let checked = self.operation(cx);
+                let (title, label) = match naming {
+                    Naming::NewFolder => (text("create-new-folder"), text("create")),
+                    Naming::NewFile => (text("create-new-file"), text("create")),
+                    Naming::Rename { .. } => (text("rename-confirm"), text("rename-confirm")),
+                };
+                let problem = checked.as_ref().err().and_then(|bad| {
+                    let id = bad.message_id()?;
+                    Some(text_with(id, "filename", input.read(cx).text()))
+                });
+                content = content
+                    .child(title4(title))
+                    .child(input.clone())
+                    .children(problem.map(caption));
+                buttons.push(
+                    confirm(label, ButtonKind::Suggested, checked.is_err())
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::Delete(_) | Self::DeleteFromTrash(_) | Self::EmptyTrash => {
+                let (title, warning) = match self {
+                    Self::EmptyTrash => (text("empty-trash-title"), text("empty-trash-warning")),
+                    Self::Delete(paths) => (
+                        text("permanently-delete-question"),
+                        text_with(
+                            "permanently-delete-warning",
+                            "target",
+                            &describe(paths.iter().map(|p| {
+                                p.file_name()
+                                    .map_or_else(Default::default, |n| n.to_string_lossy())
+                            })),
+                        ),
+                    ),
+                    Self::DeleteFromTrash(items) => (
+                        text("permanently-delete-question"),
+                        text_with(
+                            "permanently-delete-warning",
+                            "target",
+                            &describe(items.iter().map(|i| i.name.to_string_lossy())),
+                        ),
+                    ),
+                    _ => unreachable!("the arms above are the only ones"),
+                };
+                content = content.child(title4(title)).child(body(warning));
+                buttons.push(
+                    confirm(text("delete"), ButtonKind::Destructive, false)
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::Replace { request, all } => {
+                let describe = |label: &str, item: &cosmic_files::item::Item| {
+                    let size = item.metadata.file_size().map(format_size);
+                    body(format!(
+                        "{}: {} {}",
+                        text(label),
+                        item.name,
+                        size.unwrap_or_default()
+                    ))
+                };
+                content = content
+                    .child(title4(text_with(
+                        "replace-title",
+                        "filename",
+                        &request.to.name,
+                    )))
+                    .child(body(text("replace-warning-operation")))
+                    .child(describe("original-file", &request.to))
+                    .child(describe("replace-with", &request.from));
+                if request.multiple {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(switch("all", *all, cx).on_click(
+                                cx.listener(|files, _, _, cx| files.toggle_apply_to_all(cx)),
+                            ))
+                            .child(body(format!(
+                                "{} ({})",
+                                text("apply-to-all"),
+                                request.conflict_count
+                            ))),
+                    );
+                }
+                let all = *all;
+                let answer = |id: &'static str, label: &str, result: fn(bool) -> ReplaceResult| {
+                    Button::new(id, text(label))
+                        .tab_index(0)
+                        .on_click(cx.listener(move |files, _, window, cx| {
+                            files.answer(result(all), window, cx)
+                        }))
+                };
+                buttons.push(answer("skip", "skip", ReplaceResult::Skip).into_any_element());
+                buttons.push(
+                    answer("keep-both", "keep-both", |_| ReplaceResult::KeepBoth)
+                        .into_any_element(),
+                );
+                buttons.push(
+                    answer("replace", "replace", ReplaceResult::Replace)
+                        .kind(ButtonKind::Suggested)
+                        .into_any_element(),
+                );
+            }
+        }
+        let scrim = CosmicTheme::get(cx).background(false).base;
+        div()
+            .key_context(CONTEXT)
+            .track_focus(focus)
+            .on_action(cx.listener(|files, _: &Dismiss, window, cx| files.dismiss(window, cx)))
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(cosmic_gpui::rgba(scrim).opacity(0.7))
+            .child(
+                card(cx).w(px(460.0)).p(px(24.0)).child(
+                    content.child(div().flex().justify_end().gap(px(8.0)).children(buttons)),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+/// One name, or how many there are.
+fn describe<'a>(mut names: impl ExactSizeIterator<Item = std::borrow::Cow<'a, str>>) -> String {
+    match (names.len(), names.next()) {
+        (1, Some(name)) => format!("\u{201c}{name}\u{201d}"),
+        (count, _) => text_with("selected-items", "items", &count.to_string()).to_string(),
+    }
+}

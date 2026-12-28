@@ -3,9 +3,14 @@
 //! What the window shows: where it is, how it got there, and the rows in order.
 //! Nothing here draws, so it can be tested without a display.
 
-use std::{cmp::Ordering, path::PathBuf, time::SystemTime};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashSet},
+    path::PathBuf,
+    time::SystemTime,
+};
 
-use cosmic_files::location::Location;
+use cosmic_files::{TrashItem, location::Location};
 use cosmic_gpui::Sort;
 
 pub const NAME: usize = 1;
@@ -25,6 +30,8 @@ pub struct Row {
     pub modified: Option<SystemTime>,
     pub modified_text: String,
     pub icon: Option<PathBuf>,
+    /// Set for the entries of the trash.
+    pub trash: Option<TrashItem>,
 }
 
 /// The order of two rows. Folders always come first; `descending` only reverses the
@@ -52,7 +59,13 @@ pub struct Browser {
     visible: Vec<usize>,
     pub sort: Sort,
     pub show_hidden: bool,
-    selected: Option<usize>,
+    selected: BTreeSet<usize>,
+    /// Where a range selection started.
+    anchor: Option<usize>,
+    /// The row the keyboard is on.
+    cursor: Option<usize>,
+    /// Files to select once the next scan has found them.
+    wanted: Vec<PathBuf>,
     pub loading: bool,
     /// Counts scans, so the result of one the user has moved on from is dropped.
     generation: u64,
@@ -70,7 +83,10 @@ impl Browser {
                 descending: false,
             },
             show_hidden: false,
-            selected: None,
+            selected: BTreeSet::new(),
+            anchor: None,
+            cursor: None,
+            wanted: Vec::new(),
             loading: false,
             generation: 0,
         }
@@ -129,7 +145,8 @@ impl Browser {
     fn clear(&mut self) {
         self.all.clear();
         self.visible.clear();
-        self.selected = None;
+        self.wanted.clear();
+        self.deselect();
     }
 
     /// Starts a scan of the current location; pass the number to [`Self::loaded`].
@@ -143,30 +160,61 @@ impl Browser {
         if generation != self.generation {
             return false;
         }
-        let selected = self.selected_row().and_then(|row| row.path.clone());
+        let mut selected = self.selected_paths();
+        let mut cursor = self.cursor_path();
+        let wanted = std::mem::take(&mut self.wanted);
+        if let Some(first) = wanted.first() {
+            cursor = Some(first.clone());
+            selected = wanted.into_iter().collect();
+        }
         self.all = rows;
         self.loading = false;
-        self.arrange(selected);
+        self.arrange(&selected, cursor);
         true
     }
 
-    /// Filters and sorts, keeping the same file selected.
-    fn arrange(&mut self, selected: Option<PathBuf>) {
+    /// Selects `paths` when the scan that is coming has found them.
+    pub fn select_after_load(&mut self, paths: Vec<PathBuf>) {
+        self.wanted = paths;
+    }
+
+    /// Filters and sorts, keeping the same files selected.
+    fn arrange(&mut self, selected: &HashSet<PathBuf>, cursor: Option<PathBuf>) {
         let mut visible: Vec<usize> = (0..self.all.len())
             .filter(|&i| self.show_hidden || !self.all[i].hidden)
             .collect();
         visible.sort_by(|&a, &b| compare(&self.all[a], &self.all[b], self.sort));
         self.visible = visible;
-        self.selected = selected.and_then(|path| {
-            (0..self.visible.len())
-                .find(|&i| self.all[self.visible[i]].path.as_ref() == Some(&path))
-        });
+        self.deselect();
+        for index in 0..self.visible.len() {
+            let Some(path) = &self.all[self.visible[index]].path else {
+                continue;
+            };
+            if selected.contains(path) {
+                self.selected.insert(index);
+            }
+            if cursor.as_ref() == Some(path) {
+                self.cursor = Some(index);
+                self.anchor = Some(index);
+            }
+        }
+    }
+
+    fn selected_paths(&self) -> HashSet<PathBuf> {
+        self.selection()
+            .filter_map(|row| row.path.clone())
+            .collect()
+    }
+
+    fn cursor_path(&self) -> Option<PathBuf> {
+        self.cursor.and_then(|i| self.row(i)?.path.clone())
     }
 
     fn rearrange(&mut self, change: impl FnOnce(&mut Self)) {
-        let selected = self.selected_row().and_then(|row| row.path.clone());
+        let selected = self.selected_paths();
+        let cursor = self.cursor_path();
         change(self);
-        self.arrange(selected);
+        self.arrange(&selected, cursor);
     }
 
     pub fn set_sort(&mut self, sort: Sort) {
@@ -185,38 +233,95 @@ impl Browser {
         self.visible.get(index).map(|&i| &self.all[i])
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
     }
 
-    pub fn selected_row(&self) -> Option<&Row> {
-        self.selected.and_then(|index| self.row(index))
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
     }
 
-    pub fn select(&mut self, index: usize) {
-        self.selected = (index < self.len()).then_some(index);
+    /// The selected rows, top to bottom.
+    pub fn selection(&self) -> impl Iterator<Item = &Row> {
+        self.selected.iter().filter_map(|&i| self.row(i))
     }
 
-    pub fn select_first(&mut self) -> Option<usize> {
-        self.select(0);
-        self.selected
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
     }
 
-    pub fn select_last(&mut self) -> Option<usize> {
-        self.select(self.len().saturating_sub(1));
-        self.selected
+    pub fn deselect(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = (0..self.len()).collect();
+    }
+
+    /// Selects from the anchor to `index`, and nothing else.
+    fn select_range_to(&mut self, index: usize) {
+        let anchor = *self.anchor.get_or_insert(index);
+        self.selected = (anchor.min(index)..=anchor.max(index)).collect();
+        self.cursor = Some(index);
+    }
+
+    /// A click on a row, with Ctrl (`toggle`) or Shift (`range`) held or not.
+    pub fn click(&mut self, index: usize, toggle: bool, range: bool) {
+        if index >= self.len() {
+            return;
+        }
+        if range {
+            self.select_range_to(index);
+            return;
+        }
+        if !toggle {
+            self.selected.clear();
+            self.selected.insert(index);
+        } else if !self.selected.remove(&index) {
+            self.selected.insert(index);
+        }
+        self.anchor = Some(index);
+        self.cursor = Some(index);
+    }
+
+    /// A right click: a row outside the selection replaces it.
+    pub fn click_for_menu(&mut self, index: usize) {
+        if !self.is_selected(index) {
+            self.click(index, false, false);
+        }
+    }
+
+    fn move_to(&mut self, index: usize, extend: bool) -> Option<usize> {
+        if index >= self.len() {
+            return None;
+        }
+        if extend {
+            self.select_range_to(index);
+        } else {
+            self.click(index, false, false);
+        }
+        self.cursor
+    }
+
+    pub fn select_first(&mut self, extend: bool) -> Option<usize> {
+        self.move_to(0, extend)
+    }
+
+    pub fn select_last(&mut self, extend: bool) -> Option<usize> {
+        self.move_to(self.len().checked_sub(1)?, extend)
     }
 
     /// Moves the selection by `by` rows, stopping at the ends.
-    pub fn step(&mut self, by: isize) -> Option<usize> {
+    pub fn step(&mut self, by: isize, extend: bool) -> Option<usize> {
         let last = self.len().checked_sub(1)?;
-        let next = match self.selected {
+        let next = match self.cursor {
             Some(current) => current.saturating_add_signed(by).min(last),
             None if by > 0 => 0,
             None => last,
         };
-        self.selected = Some(next);
-        self.selected
+        self.move_to(next, extend)
     }
 }
 
@@ -272,28 +377,68 @@ mod tests {
         assert_eq!(names(&browser), ["zoo", "b.txt", "A.txt"]);
     }
 
+    fn selected(browser: &Browser) -> Vec<&str> {
+        browser.selection().map(|row| row.name.as_str()).collect()
+    }
+
     #[test]
     fn the_selected_file_stays_selected_when_the_order_changes() {
         let mut browser = browser();
-        browser.select(2);
+        browser.click(2, false, false);
         browser.toggle_hidden();
-        assert_eq!(browser.selected_row().unwrap().name, "b.txt");
+        assert_eq!(selected(&browser), ["b.txt"]);
         assert_eq!(browser.len(), 4);
     }
 
     #[test]
     fn stepping_stops_at_the_ends() {
         let mut browser = browser();
-        assert_eq!(browser.step(1), Some(0));
-        assert_eq!(browser.step(-1), Some(0));
-        assert_eq!(browser.step(100), Some(2));
+        assert_eq!(browser.step(1, false), Some(0));
+        assert_eq!(browser.step(-1, false), Some(0));
+        assert_eq!(browser.step(100, false), Some(2));
     }
 
     #[test]
     fn home_and_end_work_with_nothing_selected() {
         let mut browser = browser();
-        assert_eq!(browser.select_last(), Some(2));
-        assert_eq!(browser.select_first(), Some(0));
+        assert_eq!(browser.select_last(false), Some(2));
+        assert_eq!(browser.select_first(false), Some(0));
+    }
+
+    #[test]
+    fn shift_takes_a_range_from_where_it_started_and_ctrl_toggles() {
+        let mut browser = browser();
+        browser.click(1, false, false);
+        browser.click(2, false, true);
+        assert_eq!(selected(&browser), ["A.txt", "b.txt"]);
+        browser.click(0, false, true);
+        assert_eq!(selected(&browser), ["zoo", "A.txt"]);
+        browser.click(1, true, false);
+        assert_eq!(selected(&browser), ["zoo"]);
+    }
+
+    #[test]
+    fn a_right_click_keeps_a_selection_it_is_inside() {
+        let mut browser = browser();
+        browser.select_all();
+        browser.click_for_menu(1);
+        assert_eq!(browser.selected_count(), 3);
+        browser.click(0, false, false);
+        browser.click_for_menu(1);
+        assert_eq!(selected(&browser), ["A.txt"]);
+    }
+
+    #[test]
+    fn new_files_are_selected_once_the_scan_finds_them() {
+        let mut browser = browser();
+        browser.select_after_load(vec!["/x/new.txt".into()]);
+        let generation = browser.start_loading();
+        browser.loaded(
+            generation,
+            vec![row("new.txt", false, 1), row("old", false, 1)],
+        );
+        assert_eq!(selected(&browser), ["new.txt"]);
+        assert_eq!(browser.cursor(), Some(0));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use cosmic_files::{
     config::IconSizes,
     format_size,
     format_time::{date_time_formatter, format_time, time_formatter},
-    item::Item,
+    item::{Item, ItemMetadata},
     location::Location,
 };
 use cosmic_gpui::lookup_icon;
@@ -60,6 +60,10 @@ fn row(item: &Item, location: &Location) -> Row {
         modified: item.metadata.modified(),
         modified_text: String::new(),
         icon,
+        trash: match &item.metadata {
+            ItemMetadata::Trash { entry, .. } => Some(entry.clone()),
+            _ => None,
+        },
     }
 }
 

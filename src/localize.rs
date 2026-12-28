@@ -99,3 +99,10 @@ pub fn localize() {
 pub fn message(id: &str) -> Option<String> {
     LANGUAGE_LOADER.has(id).then(|| LANGUAGE_LOADER.get(id))
 }
+
+/// Like [`message`], for a message with one argument.
+pub fn message_with(id: &str, name: &str, value: &str) -> Option<String> {
+    LANGUAGE_LOADER
+        .has(id)
+        .then(|| LANGUAGE_LOADER.get_args(id, std::collections::HashMap::from([(name, value)])))
+}

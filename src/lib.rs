@@ -41,6 +41,8 @@ mod test_utils;
 mod thumbnail_cacher;
 mod thumbnailer;
 pub(crate) mod trash;
+/// An entry of the trash, as [`operation::Operation`] takes it.
+pub use crate::trash::TrashItem;
 mod zoom;
 
 pub(crate) type FxOrderMap<K, V> = ordermap::OrderMap<K, V, rustc_hash::FxBuildHasher>;

@@ -12,7 +12,13 @@ cosmic-files = { path = ".." }
 cosmic-gpui = { path = "../../cosmic-gpui" }
 gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d" }
 gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d", features = ["font-kit", "wayland", "x11"] }
+compio = { version = "0.19", default-features = false, features = ["macros", "polling", "runtime"] }
 dirs = "7.0.0"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 env_logger = "0.11"
 log.workspace = true
 open = "5.4.5"
+
+[dev-dependencies]
+tempfile = "3"

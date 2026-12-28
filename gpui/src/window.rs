@@ -1,19 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::Arc;
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
-use cosmic_files::{item::folder_name, localize::message, location::Location};
-use cosmic_gpui::{
-    Column, NavItem, Table, header_bar, icon_button, resize_edges, scroll, window_frame,
+use cosmic_files::{
+    item::folder_name,
+    location::Location,
+    operation::{
+        Controller, Operation, OperationErrorType, OperationSelection, ReplaceRequest,
+        ReplaceResult,
+    },
 };
+use cosmic_gpui::{
+    Button, Column, MenuEntry, MenuState, NavItem, Table, caption, context_menu, header_bar,
+    icon_button, progress_bar, resize_edges, scroll, window_frame,
+};
+use futures::StreamExt;
 use gpui::{
-    App, Context, FocusHandle, IntoElement, KeyBinding, Render, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    App, ClipboardItem, ClipboardKind, Context, Entity, FocusHandle, IntoElement, KeyBinding,
+    MouseButton, Pixels, Point, Render, ScrollStrategy, SharedString, UniformListScrollHandle,
+    Window, actions, div, prelude::*, px,
 };
 
 use crate::{
     browser::{Browser, MODIFIED, Row, SIZE},
+    dialog::{Naming, Question},
+    ops::{Event, Runner},
+    rules::goes_into_itself,
     scan::scan,
+    text::{label, text},
 };
 
 actions!(
@@ -28,7 +42,23 @@ actions!(
         Back,
         Forward,
         Reload,
-        ToggleHidden
+        ToggleHidden,
+        ExtendNext,
+        ExtendPrevious,
+        ExtendFirst,
+        ExtendLast,
+        SelectAll,
+        Deselect,
+        NewFolder,
+        NewFile,
+        Rename,
+        MoveToTrash,
+        DeletePermanently,
+        CopyFiles,
+        CutFiles,
+        PasteFiles,
+        RestoreFromTrash,
+        EmptyTrash
     ]
 );
 
@@ -48,12 +78,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-right", Forward, context),
         KeyBinding::new("f5", Reload, context),
         KeyBinding::new("ctrl-h", ToggleHidden, context),
+        KeyBinding::new("shift-down", ExtendNext, context),
+        KeyBinding::new("shift-up", ExtendPrevious, context),
+        KeyBinding::new("shift-home", ExtendFirst, context),
+        KeyBinding::new("shift-end", ExtendLast, context),
+        KeyBinding::new("ctrl-a", SelectAll, context),
+        KeyBinding::new("escape", Deselect, context),
+        KeyBinding::new("ctrl-shift-n", NewFolder, context),
+        KeyBinding::new("f2", Rename, context),
+        KeyBinding::new("delete", MoveToTrash, context),
+        KeyBinding::new("shift-delete", DeletePermanently, context),
+        KeyBinding::new("ctrl-c", CopyFiles, context),
+        KeyBinding::new("ctrl-x", CutFiles, context),
+        KeyBinding::new("ctrl-v", PasteFiles, context),
     ]);
-}
-
-/// The translation of `id`, or `id` itself so a missing string is visible.
-fn text(id: &str) -> SharedString {
-    message(id).unwrap_or_else(|| id.to_owned()).into()
 }
 
 /// The sidebar: a label and where it leads.
@@ -89,25 +127,76 @@ fn title(location: &Location) -> SharedString {
     }
 }
 
+/// An operation that has not finished.
+struct Running {
+    id: u64,
+    operation: Operation,
+    /// Dropping this cancels the operation.
+    controller: Controller,
+}
+
+/// Files that were copied or cut here.
+struct Clip {
+    paths: Vec<PathBuf>,
+    cut: bool,
+    /// What was put on the system clipboard, to notice when something else is there.
+    text: String,
+}
+
 pub struct Files {
     browser: Browser,
     /// The rows as last arranged, shared with the table's callbacks.
     shown: Arc<[Row]>,
     focus: FocusHandle,
+    dialog_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     error: Option<SharedString>,
+    /// `None` when the operation thread could not be started.
+    runner: Option<Runner>,
+    running: Vec<Running>,
+    next_id: u64,
+    question: Option<Question>,
+    /// Questions that came while another was open.
+    waiting: VecDeque<Question>,
+    clip: Option<Clip>,
+    menu: Entity<MenuState>,
 }
 
 impl Files {
     pub fn new(location: Location, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let menu = cx.new(|_| MenuState::default());
+        cx.observe(&menu, |_, _, cx| cx.notify()).detach();
+        let runner = Runner::new()
+            .inspect_err(|error| log::error!("cannot run file operations: {error}"))
+            .ok();
+        // Closing cancels what is running, which could leave a copy half done.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |files, cx| {
+                let idle = files.running.is_empty();
+                if !idle {
+                    cx.notify();
+                }
+                idle
+            })
+            .unwrap_or(true)
+        });
         let mut files = Self {
             browser: Browser::new(location),
             shown: Arc::from([]),
             focus,
+            dialog_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             error: None,
+            runner,
+            running: Vec::new(),
+            next_id: 0,
+            question: None,
+            waiting: VecDeque::new(),
+            clip: None,
+            menu,
         };
         files.load(window, cx);
         files
@@ -125,7 +214,6 @@ impl Files {
         let generation = self.browser.start_loading();
         let location = self.browser.location().clone();
         window.set_window_title(&title(&location));
-        self.error = None;
         self.refresh(cx);
         cx.spawn(async move |this, cx| {
             let rows = cx
@@ -136,15 +224,23 @@ impl Files {
             let _ = this.update(cx, |this, cx| {
                 if this.browser.loaded(generation, rows) {
                     this.refresh(cx);
+                    if let Some(cursor) = this.browser.cursor() {
+                        this.scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
+                    }
                 }
             });
         })
         .detach();
     }
 
+    fn navigated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.load(window, cx);
+    }
+
     fn go_to(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser.go_to(location) {
-            self.load(window, cx);
+            self.navigated(window, cx);
         }
     }
 
@@ -157,10 +253,37 @@ impl Files {
         };
         if row.is_dir {
             self.go_to(Location::Path(path), window, cx);
-        } else if let Err(error) = open::that_detached(&path) {
+        } else {
+            self.launch(&path, cx);
+        }
+    }
+
+    fn launch(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if let Err(error) = open::that_detached(path) {
             log::warn!("failed to open {}: {error}", path.display());
             self.error = Some(format!("{}: {error}", path.display()).into());
             cx.notify();
+        }
+    }
+
+    /// Opens what is selected: one folder, or every selected file.
+    fn open_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows: Vec<Row> = self.browser.selection().cloned().collect();
+        match rows.as_slice() {
+            [
+                Row {
+                    is_dir: true,
+                    path: Some(path),
+                    ..
+                },
+            ] => self.go_to(Location::Path(path.clone()), window, cx),
+            _ => {
+                for row in rows.iter().filter(|row| !row.is_dir) {
+                    if let Some(path) = &row.path {
+                        self.launch(path, cx);
+                    }
+                }
+            }
         }
     }
 
@@ -173,6 +296,359 @@ impl Files {
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
             cx.notify();
         }
+    }
+
+    /// The folder new files would go to, if the location is one.
+    fn folder(&self) -> Option<PathBuf> {
+        match self.browser.location() {
+            Location::Path(path) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.browser
+            .selection()
+            .filter_map(|row| row.path.clone())
+            .collect()
+    }
+
+    fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            self.waiting.push_back(question);
+            return;
+        }
+        let focus = question.focus_handle(&self.dialog_focus, cx);
+        window.focus(&focus, cx);
+        self.menu.update(cx, |menu, cx| menu.close(cx));
+        self.question = Some(question);
+        cx.notify();
+    }
+
+    fn next_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.question = None;
+        match self.waiting.pop_front() {
+            Some(question) => self.ask(question, window, cx),
+            None => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+
+    /// Closes the question without doing it. An operation that was asking is cancelled.
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Question::Replace { request, .. }) = &self.question {
+            // A full or closed channel means the operation is no longer waiting.
+            let _ = request.tx.try_send(ReplaceResult::Cancel);
+        }
+        self.next_question(window, cx);
+    }
+
+    pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        if let Question::Replace { .. } = question {
+            return;
+        }
+        // The disk may have changed since the button was drawn, so this checks again.
+        let Ok(operation) = question.operation(cx) else {
+            cx.notify();
+            return;
+        };
+        if let Some(operation) = operation {
+            self.start(operation, window, cx);
+        }
+        self.next_question(window, cx);
+    }
+
+    pub fn answer(&mut self, result: ReplaceResult, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Question::Replace { request, .. }) = &self.question {
+            let _ = request.tx.try_send(result);
+            self.next_question(window, cx);
+        }
+    }
+
+    pub fn toggle_apply_to_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(Question::Replace { all, .. }) = &mut self.question {
+            *all = !*all;
+            cx.notify();
+        }
+    }
+
+    fn start(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(runner) = &self.runner else {
+            self.error = Some(text("failed"));
+            cx.notify();
+            return;
+        };
+        let controller = Controller::default();
+        let mut events = runner.run(operation.clone(), controller.clone());
+        let id = self.next_id;
+        self.next_id += 1;
+        let idle = self.running.is_empty();
+        self.running.push(Running {
+            id,
+            operation,
+            controller,
+        });
+        self.error = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let updated = this.update_in(cx, |this, window, cx| match event {
+                    Event::Replace(request) => this.replace_asked(request, window, cx),
+                    Event::Finished(result) => {
+                        this.finished(id, Some(result), window, cx);
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+            // Still listed here means the thread stopped without an answer.
+            let _ = this.update_in(cx, |this, window, cx| this.finished(id, None, window, cx));
+        })
+        .detach();
+
+        if idle {
+            // Progress is read from the controllers, which tell nobody when it moves.
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    let busy = this.update(cx, |this, cx| {
+                        cx.notify();
+                        !this.running.is_empty()
+                    });
+                    if !matches!(busy, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn replace_asked(
+        &mut self,
+        request: ReplaceRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask(
+            Question::Replace {
+                request,
+                all: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn finished(
+        &mut self,
+        id: u64,
+        result: Option<Result<OperationSelection, cosmic_files::operation::OperationError>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(position) = self.running.iter().position(|running| running.id == id) else {
+            return;
+        };
+        let running = self.running.remove(position);
+        match result {
+            Some(Ok(selection)) => {
+                if !selection.selected.is_empty() {
+                    self.browser.select_after_load(selection.selected);
+                }
+            }
+            Some(Err(_)) if running.controller.is_cancelled() => {}
+            Some(Err(error)) => {
+                self.error = Some(match error.kind {
+                    OperationErrorType::Generic(message) => message.into(),
+                    OperationErrorType::PasswordRequired => text("failed"),
+                });
+            }
+            None => self.error = Some(text("failed")),
+        }
+        self.load(window, cx);
+    }
+
+    fn new_named(&mut self, naming: Naming, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folder() {
+            let question = Question::name(naming, folder, "", window, cx);
+            self.ask(question, window, cx);
+        }
+    }
+
+    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let [from] = &self.selected_paths()[..] else {
+            return;
+        };
+        let (Some(folder), Some(name)) = (from.parent(), from.file_name()) else {
+            return;
+        };
+        // A name that is not UTF-8 cannot be typed back unchanged.
+        let name = name.to_string_lossy().into_owned();
+        let naming = Naming::Rename { from: from.clone() };
+        let question = Question::name(naming, folder.to_path_buf(), &name, window, cx);
+        self.ask(question, window, cx);
+    }
+
+    fn move_to_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is in the trash can only be deleted for good.
+        if *self.browser.location() == Location::Trash {
+            self.delete_permanently(window, cx);
+            return;
+        }
+        let paths = self.selected_paths();
+        if !paths.is_empty() {
+            self.start(Operation::Delete { paths }, window, cx);
+        }
+    }
+
+    fn delete_permanently(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let question = if *self.browser.location() == Location::Trash {
+            let items: Vec<_> = self
+                .browser
+                .selection()
+                .filter_map(|row| row.trash.clone())
+                .collect();
+            (!items.is_empty()).then_some(Question::DeleteFromTrash(items))
+        } else {
+            let paths = self.selected_paths();
+            (!paths.is_empty()).then_some(Question::Delete(paths))
+        };
+        if let Some(question) = question {
+            self.ask(question, window, cx);
+        }
+    }
+
+    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<_> = self
+            .browser
+            .selection()
+            .filter_map(|row| row.trash.clone())
+            .collect();
+        if !items.is_empty() {
+            self.start(Operation::Restore { items }, window, cx);
+        }
+    }
+
+    fn empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if *self.browser.location() == Location::Trash && self.browser.len() > 0 {
+            self.ask(Question::EmptyTrash, window, cx);
+        }
+    }
+
+    fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let text = paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(text.clone()),
+        );
+        self.clip = Some(Clip { paths, cut, text });
+    }
+
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(to) = self.folder() else {
+            return;
+        };
+        let current = cx
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text());
+        let Some(clip) = self
+            .clip
+            .as_ref()
+            .filter(|clip| current.as_ref() == Some(&clip.text))
+        else {
+            return;
+        };
+        if goes_into_itself(&clip.paths, &to) {
+            self.error = Some(text("failed"));
+            cx.notify();
+            return;
+        }
+        let (paths, cut) = (clip.paths.clone(), clip.cut);
+        let operation = if cut {
+            // Cut files can be pasted once: after that they are somewhere else.
+            self.clip = None;
+            Operation::Move {
+                paths,
+                to,
+                cross_device_copy: false,
+            }
+        } else {
+            Operation::Copy { paths, to }
+        };
+        self.start(operation, window, cx);
+    }
+
+    fn open_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.menu
+            .update(cx, |menu, cx| menu.open_at(position, window, cx));
+        cx.notify();
+    }
+
+    fn menu_entries(&self) -> Vec<MenuEntry> {
+        let count = self.browser.selected_count();
+        let mut entries = Vec::new();
+        if *self.browser.location() == Location::Trash {
+            if count > 0 {
+                entries.push(MenuEntry::new(
+                    label("restore-from-trash"),
+                    RestoreFromTrash,
+                ));
+                entries.push(MenuEntry::new(
+                    label("delete-permanently"),
+                    DeletePermanently,
+                ));
+                entries.push(MenuEntry::Divider);
+            }
+            entries.push(MenuEntry::new(label("empty-trash"), EmptyTrash));
+            return entries;
+        }
+        if count > 0 {
+            entries.push(MenuEntry::new(label("open"), Open));
+            entries.push(MenuEntry::Divider);
+            entries.push(MenuEntry::new(label("cut"), CutFiles));
+            entries.push(MenuEntry::new(label("copy"), CopyFiles));
+        }
+        if self.folder().is_some() {
+            entries.push(MenuEntry::new(label("paste"), PasteFiles));
+        }
+        if count == 1 {
+            entries.push(MenuEntry::new(label("rename"), Rename));
+        }
+        if count > 0 {
+            entries.push(MenuEntry::new(label("move-to-trash"), MoveToTrash));
+            entries.push(MenuEntry::new(
+                label("delete-permanently"),
+                DeletePermanently,
+            ));
+        }
+        entries.push(MenuEntry::Divider);
+        if self.folder().is_some() {
+            entries.push(MenuEntry::new(label("new-folder"), NewFolder));
+            entries.push(MenuEntry::new(label("new-file"), NewFile));
+        }
+        entries.push(MenuEntry::new(label("select-all"), SelectAll));
+        entries.push(
+            MenuEntry::new(label("show-hidden-files"), ToggleHidden)
+                .checked(self.browser.show_hidden),
+        );
+        entries
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Table {
@@ -190,6 +666,10 @@ impl Files {
         let this = cx.entity();
         let select = this.clone();
         let activate = this.clone();
+        let menu = this.clone();
+        let marked: std::collections::HashSet<usize> = (0..self.shown.len())
+            .filter(|&i| self.browser.is_selected(i))
+            .collect();
         Table::new(
             "files",
             columns,
@@ -207,12 +687,19 @@ impl Files {
             },
         )
         .icon(move |row| icons.get(row).and_then(|row| row.icon.clone()))
-        .selected(self.browser.selected())
+        .highlight(move |row| marked.contains(&row))
         .track_scroll(&self.scroll)
-        .on_select(move |row, _, cx| {
+        .on_select(move |row, window, cx| {
+            let held = window.modifiers();
             select.update(cx, |files, cx| {
-                files.browser.select(row);
+                files.browser.click(row, held.secondary(cx), held.shift);
                 cx.notify();
+            });
+        })
+        .on_context(move |row, position, window, cx| {
+            menu.update(cx, |files, cx| {
+                files.browser.click_for_menu(row);
+                files.open_menu(position, window, cx);
             });
         })
         .on_activate(move |row, window, cx| {
@@ -287,41 +774,59 @@ impl Render for Files {
                 .items_center()
                 .justify_center()
                 .child(if self.browser.loading {
-                    SharedString::from("…")
+                    SharedString::from("\u{2026}")
                 } else {
                     text("empty-folder")
                 })
                 .into_any_element()
         };
 
-        window_frame(cx)
+        let operations = self.running.iter().map(|running| {
+            let controller = running.controller.clone();
+            let ratio = controller.progress();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(caption(
+                            running.operation.pending_text(ratio, controller.state()),
+                        ))
+                        .child(progress_bar(ratio, cx)),
+                )
+                .child(
+                    Button::new(("cancel-operation", running.id as usize), text("cancel"))
+                        .tab_index(0)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            controller.cancel();
+                            cx.notify();
+                        })),
+                )
+        });
+        let status = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .children(operations)
+            .children(self.error.clone().map(|error| div().child(error)));
+
+        let browser = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .key_context(CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(|b| b.step(1), cx)),
-            )
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
-                this.move_selection(|b| b.step(-1), cx)
-            }))
-            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
-                this.move_selection(Browser::select_first, cx)
-            }))
-            .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
-                this.move_selection(Browser::select_last, cx)
-            }))
-            .on_action(cx.listener(|this, _: &Open, window, cx| {
-                if let Some(index) = this.browser.selected() {
-                    this.open(index, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Parent, window, cx| this.parent(window, cx)))
-            .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
-            .on_action(cx.listener(|this, _: &Forward, window, cx| this.forward(window, cx)))
-            .on_action(cx.listener(|this, _: &Reload, window, cx| this.load(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| {
-                this.browser.toggle_hidden();
-                this.refresh(cx);
-            }))
+            .track_focus(&self.focus);
+        let browser = self
+            .actions(browser, cx)
             .child(header_bar(title(&location), navigation, tools, window, cx))
             .child(
                 div()
@@ -330,57 +835,135 @@ impl Render for Files {
                     .min_h_0()
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .w(px(200.0))
                             .flex_shrink_0()
                             .p(px(8.0))
                             .child(scroll("places", div().flex().flex_col().children(sidebar))),
                     )
-                    .child(div().flex_1().min_w_0().pr(px(8.0)).child(content)),
+                    .child(
+                        div()
+                            .id("content")
+                            .flex_1()
+                            .min_w_0()
+                            .pr(px(8.0))
+                            // Rows stop their own presses, so this is the empty space.
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|files, event: &gpui::MouseDownEvent, window, cx| {
+                                    files.browser.deselect();
+                                    files.open_menu(event.position, window, cx);
+                                }),
+                            )
+                            .child(content),
+                    ),
             )
-            .children(
-                self.error
-                    .clone()
-                    .map(|error| div().px(px(8.0)).child(error)),
-            )
+            .child(status);
+
+        let dialog = self
+            .question
+            .as_ref()
+            .map(|question| question.render(&self.dialog_focus, cx));
+
+        window_frame(cx)
+            .child(browser)
+            .children(context_menu(&self.menu, self.menu_entries(), window, cx))
+            .children(dialog)
             .children(resize_edges(window))
+    }
+}
+
+impl Files {
+    /// The keyboard and menu commands. None of them act while a question is open.
+    fn actions(&self, div: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        macro_rules! on {
+            ($div:expr, $action:ty, $run:expr) => {
+                $div.on_action(cx.listener(|files, _: &$action, window, cx| {
+                    if files.question.is_none() {
+                        let run: fn(&mut Files, &mut Window, &mut Context<Files>) = $run;
+                        run(files, window, cx);
+                    }
+                }))
+            };
+        }
+        let div = on!(div, SelectNext, |f, _, cx| f
+            .move_selection(|b| b.step(1, false), cx));
+        let div = on!(div, SelectPrevious, |f, _, cx| f
+            .move_selection(|b| b.step(-1, false), cx));
+        let div = on!(div, SelectFirst, |f, _, cx| f
+            .move_selection(|b| b.select_first(false), cx));
+        let div = on!(div, SelectLast, |f, _, cx| f
+            .move_selection(|b| b.select_last(false), cx));
+        let div = on!(div, ExtendNext, |f, _, cx| f
+            .move_selection(|b| b.step(1, true), cx));
+        let div = on!(div, ExtendPrevious, |f, _, cx| f
+            .move_selection(|b| b.step(-1, true), cx));
+        let div = on!(div, ExtendFirst, |f, _, cx| f
+            .move_selection(|b| b.select_first(true), cx));
+        let div = on!(div, ExtendLast, |f, _, cx| f
+            .move_selection(|b| b.select_last(true), cx));
+        let div = on!(div, SelectAll, |f, _, cx| {
+            f.browser.select_all();
+            cx.notify();
+        });
+        // Escape closes an open menu before it touches the selection.
+        let div = on!(div, Deselect, |f, _, cx| {
+            if f.menu.read(cx).is_open() {
+                f.menu.update(cx, |menu, cx| menu.close(cx));
+            } else {
+                f.browser.deselect();
+            }
+            cx.notify();
+        });
+        let div = on!(div, Open, |f, window, cx| f.open_selection(window, cx));
+        let div = on!(div, Parent, |f, window, cx| f.parent(window, cx));
+        let div = on!(div, Back, |f, window, cx| f.back(window, cx));
+        let div = on!(div, Forward, |f, window, cx| f.forward(window, cx));
+        let div = on!(div, Reload, |f, window, cx| f.load(window, cx));
+        let div = on!(div, ToggleHidden, |f, _, cx| {
+            f.browser.toggle_hidden();
+            f.refresh(cx);
+        });
+        let div = on!(div, NewFolder, |f, window, cx| f.new_named(
+            Naming::NewFolder,
+            window,
+            cx
+        ));
+        let div = on!(div, NewFile, |f, window, cx| f.new_named(
+            Naming::NewFile,
+            window,
+            cx
+        ));
+        let div = on!(div, Rename, |f, window, cx| f.rename(window, cx));
+        let div = on!(div, MoveToTrash, |f, window, cx| f
+            .move_to_trash(window, cx));
+        let div = on!(div, DeletePermanently, |f, window, cx| f
+            .delete_permanently(window, cx));
+        let div = on!(div, CopyFiles, |f, _, cx| f.copy(false, cx));
+        let div = on!(div, CutFiles, |f, _, cx| f.copy(true, cx));
+        let div = on!(div, PasteFiles, |f, window, cx| f.paste(window, cx));
+        let div = on!(div, RestoreFromTrash, |f, window, cx| f.restore(window, cx));
+        on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
     }
 }
 
 impl Files {
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser.back() {
-            self.load(window, cx);
+            self.navigated(window, cx);
         }
     }
 
     fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser.forward() {
-            self.load(window, cx);
+            self.navigated(window, cx);
         }
     }
 
     fn parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(parent) = self.browser.parent() {
             self.go_to(parent, window, cx);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_label_has_a_translation() {
-        for id in [
-            "recents",
-            "trash",
-            "name",
-            "modified",
-            "size",
-            "empty-folder",
-        ] {
-            assert!(message(id).is_some(), "{id}");
         }
     }
 }

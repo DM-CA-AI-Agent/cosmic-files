@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 mod browser;
+mod dialog;
+mod ops;
+mod rules;
 mod scan;
+mod text;
 mod window;
 
 use std::path::PathBuf;
@@ -27,6 +31,7 @@ fn main() {
         CosmicTheme::set_mode(Mode::System, cx);
         CosmicTheme::follow_changes(cx);
         window::bind_keys(cx);
+        dialog::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
