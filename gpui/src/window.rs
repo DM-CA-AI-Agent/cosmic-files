@@ -5,7 +5,7 @@ use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 use cosmic_files::{
     dialog::{DialogChoice, DialogKind},
     item::folder_name,
-    location::Location,
+    location::{Location, SearchLocation},
     operation::{
         Controller, Operation, OperationErrorType, OperationSelection, ReplaceRequest,
         ReplaceResult,
@@ -30,6 +30,7 @@ use crate::{
     ops::{Event, Runner},
     rules::goes_into_itself,
     scan::scan,
+    search::search,
     text::{label, text},
     watch::{Watch, watch},
 };
@@ -62,11 +63,14 @@ actions!(
         CutFiles,
         PasteFiles,
         RestoreFromTrash,
-        EmptyTrash
+        EmptyTrash,
+        Find
     ]
 );
 
 const CONTEXT: &str = "Files";
+/// The extra column of search results.
+const FOLDER: usize = 4;
 
 pub fn bind_keys(cx: &mut App) {
     let context = Some(CONTEXT);
@@ -95,6 +99,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopyFiles, context),
         KeyBinding::new("ctrl-x", CutFiles, context),
         KeyBinding::new("ctrl-v", PasteFiles, context),
+        KeyBinding::new("ctrl-f", Find, context),
     ]);
 }
 
@@ -147,6 +152,14 @@ struct Clip {
     text: String,
 }
 
+/// The search box, while it is showing.
+struct Search {
+    input: Entity<TextInput>,
+    /// Gathers the results. Replacing it stops the search before it.
+    task: Option<Task<()>>,
+    _events: Subscription,
+}
+
 /// The extra state of a window that is choosing files for someone.
 struct Chooser {
     kind: DialogKind,
@@ -175,6 +188,7 @@ pub struct Files {
     clip: Option<Clip>,
     menu: Entity<MenuState>,
     chooser: Option<Chooser>,
+    search: Option<Search>,
     /// The folder being watched, and the task that reloads when it changes.
     watching: Option<(PathBuf, Watch, Task<()>)>,
 }
@@ -215,6 +229,7 @@ impl Files {
             clip: None,
             menu,
             chooser: None,
+            search: None,
             watching: None,
         };
         files.load(window, cx);
@@ -376,10 +391,15 @@ impl Files {
 
     /// Scans the current location without holding up the window.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let generation = self.browser.start_loading();
-        let location = self.browser.location().clone();
         window.set_window_title(&self.window_title());
         self.watch_folder(window, cx);
+        // A change on disk or a finished operation runs the search again.
+        if !self.search_term(cx).is_empty() {
+            self.run_search(cx);
+            return;
+        }
+        let generation = self.browser.start_loading();
+        let location = self.browser.location().clone();
         self.refresh(cx);
         cx.spawn(async move |this, cx| {
             let rows = cx
@@ -401,12 +421,115 @@ impl Files {
 
     fn navigated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.search = None;
         self.load(window, cx);
     }
 
     fn go_to(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         if self.browser.go_to(location) {
             self.navigated(window, cx);
+        }
+    }
+
+    fn search_term(&self, cx: &App) -> String {
+        self.search.as_ref().map_or_else(String::new, |search| {
+            search.input.read(cx).text().to_owned()
+        })
+    }
+
+    /// The place a search from here would look in.
+    fn search_place(&self) -> Option<SearchLocation> {
+        match self.browser.location() {
+            Location::Path(path) => Some(SearchLocation::Path(path.clone())),
+            Location::Recents => Some(SearchLocation::Recents),
+            Location::Trash => Some(SearchLocation::Trash),
+            _ => None,
+        }
+    }
+
+    fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_place().is_none() {
+            return;
+        }
+        if self.search.is_none() {
+            // Escape is left for the window, which closes the box.
+            let input = cx.new(|cx| TextInput::new(text("search"), cx).keep_text_on_escape());
+            let events = cx.subscribe_in(&input, window, |files, _, event, window, cx| {
+                match event {
+                    TextInputEvent::Changed => files.search_changed(window, cx),
+                    // Enter moves to the results, where the arrows work.
+                    TextInputEvent::Submitted => {
+                        window.focus(&files.focus, cx);
+                        files.move_selection(|b| b.select_first(false), cx);
+                    }
+                }
+            });
+            self.search = Some(Search {
+                input,
+                task: None,
+                _events: events,
+            });
+        }
+        if let Some(search) = &self.search {
+            window.focus(&search.input.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            window.focus(&self.focus, cx);
+            self.browser.deselect();
+            self.load(window, cx);
+        }
+    }
+
+    fn search_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_term(cx).is_empty() {
+            if let Some(search) = &mut self.search {
+                search.task = None;
+            }
+            self.load(window, cx);
+        } else {
+            self.run_search(cx);
+        }
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let term = self.search_term(cx);
+        let Some(place) = self.search_place() else {
+            return;
+        };
+        let show_hidden = self.browser.show_hidden;
+        let generation = self.browser.start_results();
+        self.refresh(cx);
+        let task = cx.spawn(async move |this, cx| {
+            // Waits for a pause in the typing before walking the disk.
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let mut results = search(place, term, show_hidden).ready_chunks(500);
+            while let Some(rows) = results.next().await {
+                let current = this.update(cx, |this, cx| {
+                    let current = this.browser.add_results(generation, rows);
+                    this.refresh(cx);
+                    current
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+                // Lets the rows pile up, so the list is not re-sorted for each one.
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.browser.finish_results(generation);
+                cx.notify();
+            });
+        });
+        if let Some(search) = &mut self.search {
+            search.task = Some(task);
         }
     }
 
@@ -941,7 +1064,8 @@ impl Files {
     }
 
     fn table(&self, cx: &mut Context<Self>) -> Table {
-        let columns = vec![
+        let searching = !self.search_term(cx).is_empty();
+        let mut columns = vec![
             Column::icon("", 40.0),
             Column::fill(text("name")),
             Column {
@@ -950,6 +1074,9 @@ impl Files {
             },
             Column::number(text("size"), 100.0),
         ];
+        if searching {
+            columns.push(Column::text(text("location"), 220.0));
+        }
         let cells = self.shown.clone();
         let icons = self.shown.clone();
         let this = cx.entity();
@@ -971,6 +1098,7 @@ impl Files {
                 match column {
                     MODIFIED => row.modified_text.clone().into(),
                     SIZE => row.size_text.clone().into(),
+                    FOLDER => row.folder.clone().into(),
                     _ => row.name.clone().into(),
                 }
             },
@@ -998,7 +1126,7 @@ impl Files {
         .on_sort(move |sort, _, cx| {
             this.update(cx, |files, cx| {
                 // The icon column has nothing to sort by.
-                if sort.column != 0 {
+                if sort.column != 0 && sort.column != FOLDER {
                     files.browser.set_sort(sort);
                     files.refresh(cx);
                 }
@@ -1032,6 +1160,10 @@ impl Render for Files {
         let tools = div()
             .flex()
             .gap(px(4.0))
+            .child(
+                icon_button("search", "system-search-symbolic", "\u{1f50d}", cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.find(window, cx))),
+            )
             .child(
                 icon_button("hidden", "view-reveal-symbolic", ".*", cx).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -1124,6 +1256,11 @@ impl Render for Files {
                 window,
                 cx,
             ))
+            .children(
+                self.search
+                    .as_ref()
+                    .map(|search| div().px(px(8.0)).pb(px(8.0)).child(search.input.clone())),
+            )
             .child(
                 div()
                     .flex()
@@ -1205,9 +1342,11 @@ impl Files {
             cx.notify();
         });
         // Escape closes an open menu before it touches the selection.
-        let div = on!(div, Deselect, |f, _, cx| {
+        let div = on!(div, Deselect, |f, window, cx| {
             if f.menu.read(cx).is_open() {
                 f.menu.update(cx, |menu, cx| menu.close(cx));
+            } else if f.search.is_some() {
+                f.close_search(window, cx);
             } else {
                 f.browser.deselect();
             }
@@ -1241,6 +1380,7 @@ impl Files {
         let div = on!(div, CutFiles, |f, _, cx| f.copy(true, cx));
         let div = on!(div, PasteFiles, |f, window, cx| f.paste(window, cx));
         let div = on!(div, RestoreFromTrash, |f, window, cx| f.restore(window, cx));
+        let div = on!(div, Find, |f, window, cx| f.find(window, cx));
         on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
     }
 }

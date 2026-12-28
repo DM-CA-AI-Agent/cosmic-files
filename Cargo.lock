@@ -1707,6 +1707,7 @@ dependencies = [
  "glob",
  "gpui",
  "gpui_platform",
+ "icu",
  "log",
  "notify-debouncer-full",
  "open",

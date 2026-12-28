@@ -16,6 +16,7 @@ compio = { version = "0.19", default-features = false, features = ["macros", "po
 dirs = "7.0.0"
 futures = "0.3"
 glob = "0.3"
+icu = "2.4.0"
 notify-debouncer-full = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 env_logger = "0.11"

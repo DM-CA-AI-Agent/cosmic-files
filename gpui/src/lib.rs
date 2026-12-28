@@ -8,6 +8,7 @@ mod dialog;
 mod ops;
 mod rules;
 mod scan;
+mod search;
 mod text;
 mod watch;
 mod window;

@@ -9,10 +9,11 @@ use cosmic_files::{
     config::IconSizes,
     format_size,
     format_time::{date_time_formatter, format_time, time_formatter},
-    item::{Item, ItemMetadata},
+    item::{Item, ItemMetadata, SearchItem, item_from_search_item},
     location::Location,
 };
 use cosmic_gpui::lookup_icon;
+use icu::datetime::{DateTimeFormatter, fieldsets};
 
 use crate::browser::Row;
 
@@ -59,6 +60,7 @@ fn row(item: &Item, location: &Location) -> Row {
         size_text: size.map(format_size).unwrap_or_default(),
         modified: item.metadata.modified(),
         modified_text: String::new(),
+        folder: String::new(),
         icon,
         mime: item.mime.essence_str().to_owned(),
         trash: match &item.metadata {
@@ -68,19 +70,44 @@ fn row(item: &Item, location: &Location) -> Row {
     }
 }
 
+/// Turns items into rows. Making the formatters is costly, so keep one of these.
+pub struct Rows {
+    date_time: DateTimeFormatter<fieldsets::YMDT>,
+    time: DateTimeFormatter<fieldsets::T>,
+}
+
+impl Rows {
+    pub fn new() -> Self {
+        Self {
+            date_time: date_time_formatter(true),
+            time: time_formatter(true),
+        }
+    }
+
+    fn finish(&self, mut row: Row) -> Row {
+        row.modified_text = row
+            .modified
+            .map(|modified| format_time(modified, &self.date_time, &self.time).to_string())
+            .unwrap_or_default();
+        row
+    }
+
+    fn item(&self, item: &Item, location: &Location) -> Row {
+        self.finish(row(item, location))
+    }
+
+    pub fn search_result(&self, result: SearchItem) -> Row {
+        let location = match result {
+            SearchItem::Trash(..) => Location::Trash,
+            SearchItem::Path(..) => Location::Recents,
+        };
+        let item = item_from_search_item(result, IconSizes::default());
+        self.item(&item, &location)
+    }
+}
+
 pub fn scan(location: &Location) -> Vec<Row> {
     let (_, items) = location.scan(IconSizes::default());
-    let date_time = date_time_formatter(true);
-    let time = time_formatter(true);
-    items
-        .iter()
-        .map(|item| {
-            let mut row = row(item, location);
-            row.modified_text = row
-                .modified
-                .map(|modified| format_time(modified, &date_time, &time).to_string())
-                .unwrap_or_default();
-            row
-        })
-        .collect()
+    let rows = Rows::new();
+    items.iter().map(|item| rows.item(item, location)).collect()
 }

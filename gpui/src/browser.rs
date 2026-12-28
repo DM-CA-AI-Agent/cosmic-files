@@ -29,6 +29,8 @@ pub struct Row {
     pub size_text: String,
     pub modified: Option<SystemTime>,
     pub modified_text: String,
+    /// Where it is, shown when the rows come from more than one folder.
+    pub folder: String,
     pub icon: Option<PathBuf>,
     pub mime: String,
     /// Set for the entries of the trash.
@@ -178,6 +180,30 @@ impl Browser {
         self.loading = false;
         self.arrange(&selected, cursor);
         true
+    }
+
+    /// Empties the list to take results a few at a time, dropping any scan still
+    /// under way. Returns the number to pass to [`Self::add_results`].
+    pub fn start_results(&mut self) -> u64 {
+        self.clear();
+        self.start_loading()
+    }
+
+    pub fn add_results(&mut self, generation: u64, rows: Vec<Row>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let selected = self.selected_paths();
+        let cursor = self.cursor_path();
+        self.all.extend(rows);
+        self.arrange(&selected, cursor);
+        true
+    }
+
+    pub fn finish_results(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.loading = false;
+        }
     }
 
     /// Selects `paths` when the scan that is coming has found them.
@@ -452,6 +478,21 @@ mod tests {
         );
         assert_eq!(selected(&browser), ["new.txt"]);
         assert_eq!(browser.cursor(), Some(0));
+    }
+
+    #[test]
+    fn results_arrive_in_order_and_a_newer_search_takes_over() {
+        let mut browser = browser();
+        let first = browser.start_results();
+        assert!(browser.add_results(first, vec![row("b", false, 1)]));
+        browser.click(0, false, false);
+        assert!(browser.add_results(first, vec![row("a", false, 1)]));
+        assert_eq!(names(&browser), ["a", "b"]);
+        assert_eq!(selected(&browser), ["b"]);
+        let second = browser.start_results();
+        assert!(!browser.add_results(first, vec![row("c", false, 1)]));
+        assert!(browser.add_results(second, Vec::new()));
+        assert_eq!(browser.len(), 0);
     }
 
     #[test]
