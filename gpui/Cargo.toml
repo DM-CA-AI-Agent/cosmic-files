@@ -8,6 +8,8 @@ description = "COSMIC Files on GPUI. Becomes cosmic-files once it can do what th
 
 [dependencies]
 cosmic-files = { path = ".." }
+# The file manager service, as the libcosmic applet offers it.
+zbus = { version = "6", features = ["tokio-multithread"] }
 # Only for the image handles the thumbnailer returns.
 cosmic = { git = "https://github.com/pop-os/libcosmic.git", package = "libcosmic", default-features = false }
 # `cosmic-gpui` lives in cosmic-epoch-gpui, so this builds from inside that checkout.

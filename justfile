@@ -37,9 +37,11 @@ icons-dst := clean(rootdir / prefix) / 'share' / 'icons' / 'hicolor'
 
 # Which front end is built and installed: 'gpui' for the one in gpui/, which needs
 # the cosmic-epoch-gpui checkout around it, or 'iced' for the libcosmic one.
-ui := env('COSMIC_UI', 'iced')
+ui := env('COSMIC_UI', 'gpui')
 gpui-target := absolute_path(env('CARGO_TARGET_DIR', 'target')) / 'gpui'
 install-src := if ui == 'gpui' { gpui-target / 'release' / 'cosmic-files-gpui' } else { cargo-target-dir / 'release' / name }
+# The GPUI front end draws the desktop too, when run under the applet's name.
+applet-install-src := if ui == 'gpui' { install-src } else { applet-src }
 
 # Default recipe which runs `just build-release`
 default: build-release
@@ -105,7 +107,7 @@ heaptrack *args:
 install:
     install -Dm0755 {{install-src}} {{bin-dst}}
     install -Dm0755 {{thumbnailer-bin-src}} {{thumbnailer-bin-dst}}
-    install -Dm0755 {{applet-src}} {{applet-dst}}
+    install -Dm0755 {{applet-install-src}} {{applet-dst}}
     install -Dm0644 {{desktop-src}} {{desktop-dst}}
     install -Dm0644 {{metainfo-src}} {{metainfo-dst}}
     install -Dm0644 {{thumbnailer-src}} {{thumbnailer-dst}}
@@ -115,7 +117,7 @@ install:
 
 # Installs applet files
 install-applet:
-    install -Dm0755 {{applet-src}} {{applet-dst}}
+    install -Dm0755 {{applet-install-src}} {{applet-dst}}
 
 # Uninstalls installed files
 uninstall:
