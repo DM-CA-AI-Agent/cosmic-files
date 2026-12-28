@@ -5,7 +5,6 @@
 //! as `cosmic-files-applet`, it draws them and answers other programs' requests
 //! to show files.
 
-#[path = "../../cosmic-files-applet/src/file_manager.rs"]
 mod file_manager;
 
 use std::{

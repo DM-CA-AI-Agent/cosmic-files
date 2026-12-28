@@ -127,6 +127,13 @@ pub enum Question {
         action: ContextActionPreset,
         paths: Vec<PathBuf>,
     },
+    /// A program or launcher that is not yet trusted to run.
+    RunProgram {
+        path: PathBuf,
+        launcher: bool,
+        /// The launcher's own action, if not its main command.
+        action: Option<String>,
+    },
     NetworkDrive {
         input: Entity<TextInput>,
         _submitted: Subscription,
@@ -354,6 +361,7 @@ impl Question {
             Self::OpenWith { .. }
             | Self::SidebarLabel { .. }
             | Self::RunAction { .. }
+            | Self::RunProgram { .. }
             | Self::NetworkDrive { .. }
             | Self::MountAuth { .. }
             | Self::Properties(_)
@@ -574,6 +582,21 @@ impl Question {
                 content = content.child(title4(title)).children(warning.map(body));
                 buttons.push(
                     confirm(text("run"), ButtonKind::Suggested, false)
+                        .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Self::RunProgram { path, .. } => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                content = content
+                    .child(title4(text("set-executable-and-launch")))
+                    .child(body(text_with(
+                        "set-executable-and-launch-description",
+                        "name",
+                        &name,
+                    )));
+                buttons.push(
+                    confirm(text("set-and-launch"), ButtonKind::Suggested, false)
                         .on_click(cx.listener(|files, _, window, cx| files.confirm(window, cx)))
                         .into_any_element(),
                 );

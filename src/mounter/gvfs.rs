@@ -1,22 +1,18 @@
-use cosmic::iced::futures::future::BoxFuture;
-use cosmic::iced::futures::stream::{self as streams, BoxStream};
-use cosmic::iced::futures::{FutureExt, SinkExt, StreamExt};
-use cosmic::iced::{Subscription, stream};
-use cosmic::{Task, widget};
+use futures::future::BoxFuture;
+use futures::stream::{self as streams, BoxStream};
+use futures::{FutureExt, StreamExt};
 use gio::glib;
 use gio::prelude::*;
-use std::any::TypeId;
-use std::future::pending;
-use std::hash::Hash;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::{Mounter, MounterAuth, MounterItem, MounterItems, MounterMessage};
 use crate::config::IconSizes;
 use crate::err_str;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail};
+use crate::item::{DirSize, Item, ItemMetadata, ItemThumbnail};
 use crate::location::Location;
+use crate::mime_icon::mime_for_path;
 use crate::scan::parse_hidden_file;
 
 const TARGET_URI_ATTRIBUTE: &str = "standard::target-uri";
@@ -47,20 +43,16 @@ fn resolve_uri(uri: &str) -> (String, gio::File) {
     (uri.to_string(), file)
 }
 
-fn gio_icon_to_path(icon: &gio::Icon, size: u16) -> Option<PathBuf> {
-    if let Some(themed_icon) = icon.downcast_ref::<gio::ThemedIcon>() {
-        for name in themed_icon.names() {
-            let named = widget::icon::from_name(name.as_str()).size(size);
-            if let Some(path) = named.path() {
-                return Some(path);
-            }
-        }
+/// The theme name or file behind a GIO icon.
+fn gio_icon_name(icon: &gio::Icon) -> Option<String> {
+    if let Some(themed) = icon.downcast_ref::<gio::ThemedIcon>() {
+        return themed.names().first().map(ToString::to_string);
     }
-    //TODO: handle more gio icon types
-    None
+    let file = icon.downcast_ref::<gio::FileIcon>()?.file().path()?;
+    Some(file.to_string_lossy().into_owned())
 }
 
-fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
+fn items(monitor: &gio::VolumeMonitor, _sizes: IconSizes) -> MounterItems {
     let mut items: MounterItems = (monitor.mounts().into_iter())
         .enumerate()
         // Hide shadowed mounts
@@ -83,8 +75,8 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
                 name: mount.name().into(),
                 is_mounted: true,
                 is_remote,
-                icon_opt: gio_icon_to_path(&MountExt::icon(&mount), sizes.grid()),
-                icon_symbolic_opt: gio_icon_to_path(&MountExt::symbolic_icon(&mount), 16),
+                icon_opt: gio_icon_name(&MountExt::icon(&mount)),
+                icon_symbolic_opt: gio_icon_name(&MountExt::symbolic_icon(&mount)),
                 path_opt: root.path(),
             })
         })
@@ -106,8 +98,8 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
                     name: volume.name().into(),
                     is_mounted: false,
                     is_remote: false,
-                    icon_opt: gio_icon_to_path(&VolumeExt::icon(&volume), sizes.grid()),
-                    icon_symbolic_opt: gio_icon_to_path(&VolumeExt::symbolic_icon(&volume), 16),
+                    icon_opt: gio_icon_name(&VolumeExt::icon(&volume)),
+                    icon_symbolic_opt: gio_icon_name(&VolumeExt::symbolic_icon(&volume)),
                     path_opt: None,
                 })
             }),
@@ -115,7 +107,7 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
     items
 }
 
-fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
+fn network_scan(uri: &str, _sizes: IconSizes) -> Result<Vec<Item>, String> {
     let force_dir = uri.starts_with("network:///");
     let (_, file) = resolve_uri(uri);
 
@@ -197,29 +189,12 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             }
         };
 
-        let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = {
-            let file_icon = |size| {
-                info.icon()
-                    .as_ref()
-                    .and_then(|icon| gio_icon_to_path(icon, size))
-                    .map(widget::icon::from_path)
-                    .unwrap_or(
-                        widget::icon::from_name(if metadata.is_dir() {
-                            "folder"
-                        } else {
-                            "text-x-generic"
-                        })
-                        .size(size)
-                        .handle(),
-                    )
-            };
-            (
-                //TODO: get mime from content_type?
-                "inode/directory".parse().unwrap(),
-                file_icon(sizes.grid()),
-                file_icon(sizes.list()),
-                file_icon(sizes.list_condensed()),
-            )
+        let mime: mime_guess::Mime = if metadata.is_dir() {
+            //TODO: make this a static
+            "inode/directory".parse().unwrap()
+        } else {
+            // Only the name is looked at: reading a remote file to guess is too slow.
+            mime_for_path(Path::new(&name), None, true)
         };
 
         // Check if item is hidden
@@ -236,13 +211,10 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             location_opt: Some(location),
             image_dimensions: None,
             mime,
-            icon_handle_grid,
-            icon_handle_list,
-            icon_handle_list_condensed,
+            icon: None,
             thumbnail_opt: Some(ItemThumbnail::NotImage),
             //TODO: scan directory size on gvfs mounts?
             dir_size: DirSize::NotDirectory,
-            state: ItemState::default(),
         });
     }
     Ok(items)
@@ -349,8 +321,8 @@ pub struct GvfsItem {
     name: String,
     is_mounted: bool,
     is_remote: bool,
-    icon_opt: Option<PathBuf>,
-    icon_symbolic_opt: Option<PathBuf>,
+    icon_opt: Option<String>,
+    icon_symbolic_opt: Option<String>,
     path_opt: Option<PathBuf>,
 }
 
@@ -371,13 +343,13 @@ impl GvfsItem {
         self.uri.clone()
     }
 
-    pub fn icon(&self, symbolic: bool) -> Option<widget::icon::Handle> {
+    pub fn icon(&self, symbolic: bool) -> Option<String> {
         if symbolic {
             self.icon_symbolic_opt.as_ref()
         } else {
             self.icon_opt.as_ref()
         }
-        .map(|icon| widget::icon::from_path(icon.clone()))
+        .cloned()
     }
 
     pub fn path(&self) -> Option<PathBuf> {
@@ -752,14 +724,6 @@ impl Mounter for Gvfs {
         self.command_tx.send(Cmd::Unmount(item)).unwrap();
     }
 
-    fn mount(&self, item: MounterItem) -> Task<()> {
-        Task::future(self.attach(item))
-    }
-
-    fn network_drive(&self, uri: String) -> Task<bool> {
-        Task::future(self.connect(uri))
-    }
-
     fn network_scan(&self, uri: &str, sizes: IconSizes) -> Option<Result<Vec<Item>, String>> {
         let (items_tx, mut items_rx) = mpsc::channel(1);
         self.command_tx
@@ -774,41 +738,5 @@ impl Mounter for Gvfs {
             .send(Cmd::DirInfo(uri.to_string(), result_tx))
             .unwrap();
         result_rx.blocking_recv().and_then(|res| res.ok())
-    }
-
-    fn unmount(&self, item: MounterItem) -> Task<()> {
-        let command_tx = self.command_tx.clone();
-        Task::future(async move {
-            command_tx.send(Cmd::Unmount(item)).unwrap();
-        })
-    }
-
-    fn subscription(&self) -> Subscription<MounterMessage> {
-        struct Wrapper(
-            mpsc::UnboundedSender<Cmd>,
-            Arc<crate::channel::Receiver<Event>>,
-        );
-        impl Hash for Wrapper {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                TypeId::of::<Self>().hash(state);
-            }
-        }
-        Subscription::run_with(
-            Wrapper(self.command_tx.clone(), self.event_rx.clone()),
-            |Wrapper(command_tx, event_rx)| {
-                let mut events = watch(command_tx.clone(), event_rx.clone());
-                stream::channel(
-                    1,
-                    move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
-                        MounterMessage,
-                    >| async move {
-                        while let Some(message) = events.next().await {
-                            output.send(message).await.unwrap();
-                        }
-                        pending().await
-                    },
-                )
-            },
-        )
     }
 }

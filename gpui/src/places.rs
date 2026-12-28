@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The sidebar, from the same favorites the libcosmic app keeps.
+//! The sidebar, from the same favorites upstream COSMIC Files keeps.
 
 use std::path::{Path, PathBuf};
 

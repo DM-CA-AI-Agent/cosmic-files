@@ -61,7 +61,7 @@ pub fn thumbnail(path: &Path, mime: &str) -> Option<PathBuf> {
     };
     let mime = mime.parse().ok()?;
     match ItemThumbnail::new(path, metadata, mime, SIZE, MAX_MEMORY_MB, 1, MAX_FILE_MB) {
-        ItemThumbnail::Image(cosmic::widget::image::Handle::Path(_, path), _) => Some(path),
+        ItemThumbnail::Image(path, _) => Some(path),
         _ => None,
     }
 }

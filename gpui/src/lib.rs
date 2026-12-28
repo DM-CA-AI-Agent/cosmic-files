@@ -9,6 +9,7 @@ mod dialog;
 mod dnd;
 mod drives;
 mod grid;
+mod launch;
 mod ops;
 mod places;
 mod properties;
@@ -34,6 +35,7 @@ pub use settings::theme_mode;
 
 pub fn init(cx: &mut gpui::App) {
     cosmic_files::localize::localize();
+    cosmic_files::register_image_decoders();
     window::bind_keys(cx);
     dialog::bind_keys(cx);
 }

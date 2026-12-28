@@ -19,7 +19,7 @@ use cosmic_files::{
         Controller, Operation, OperationErrorType, OperationSelection, ReplaceRequest,
         ReplaceResult,
     },
-    tab::View,
+    view::View,
 };
 use cosmic_gpui::{
     Button, ButtonKind, Column, CosmicTheme, MenuEntry, MenuState, NavItem, Table, TextInput,
@@ -40,6 +40,7 @@ use crate::{
     dialog::{Naming, Question},
     dnd::{self, Dragged},
     drives::Drives,
+    launch,
     ops::{Event, Runner},
     places::{Place, is_favorite, places, toggle_favorite},
     properties::{Properties, folder_size, size_line, with_permission},
@@ -115,6 +116,13 @@ actions!(
 #[action(namespace = files, no_json)]
 pub struct RunContextAction {
     index: usize,
+}
+
+/// Something extra a launcher offers to do, by its id in the file.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = files, no_json)]
+pub struct RunLauncherAction {
+    id: String,
 }
 
 pub(crate) const CONTEXT: &str = "Files";
@@ -917,11 +925,28 @@ impl Files {
         } else if self.chooser.is_some() {
             self.accept(window, cx);
         } else {
-            self.launch(&path, cx);
+            let mime = row.mime.clone();
+            self.launch(&path, &mime, window, cx);
         }
     }
 
-    fn launch(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+    /// Opens a file: programs and launchers are run, the rest go to their app.
+    fn launch(
+        &mut self,
+        path: &std::path::Path,
+        mime: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if launch::is_program(mime) {
+            let launcher = mime == launch::LAUNCHER;
+            if launcher && !launch::trusted(path) {
+                self.ask_to_run(path, launcher, None, window, cx);
+            } else {
+                self.run_program(path, launcher, None, window, cx);
+            }
+            return;
+        }
         match open::that_detached(path) {
             Ok(()) => self.remember(path),
             Err(error) => {
@@ -929,6 +954,62 @@ impl Files {
                 self.error = Some(format!("{}: {error}", path.display()).into());
                 cx.notify();
             }
+        }
+    }
+
+    fn run_program(
+        &mut self,
+        path: &Path,
+        launcher: bool,
+        action: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match launch::run(path, launcher, action.as_deref()) {
+            Ok(()) => self.remember(path),
+            // A program that is not yet allowed to run.
+            Err(_) if !launcher && !launch::trusted(path) => {
+                self.ask_to_run(path, launcher, action, window, cx);
+            }
+            Err(error) => {
+                log::warn!("failed to run {}: {error}", path.display());
+                self.error = Some(format!("{}: {error}", path.display()).into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn ask_to_run(
+        &mut self,
+        path: &Path,
+        launcher: bool,
+        action: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let question = Question::RunProgram {
+            path: path.to_path_buf(),
+            launcher,
+            action,
+        };
+        self.ask(question, window, cx);
+    }
+
+    /// The selected launcher, if that is all that is selected.
+    fn selected_launcher(&self) -> Option<PathBuf> {
+        let (path, mime) = self.selected_file()?;
+        (mime.essence_str() == launch::LAUNCHER).then_some(path)
+    }
+
+    fn run_launcher_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_launcher() else {
+            return;
+        };
+        let action = Some(id.to_owned());
+        if launch::trusted(&path) {
+            self.run_program(&path, true, action, window, cx);
+        } else {
+            self.ask_to_run(&path, true, action, window, cx);
         }
     }
 
@@ -965,7 +1046,7 @@ impl Files {
             _ => {
                 for row in rows.iter().filter(|row| !row.is_dir) {
                     if let Some(path) = &row.path {
-                        self.launch(path, cx);
+                        self.launch(path, &row.mime, window, cx);
                     }
                 }
             }
@@ -1082,6 +1163,23 @@ impl Files {
             Question::RunAction { action, paths } => {
                 action.run(paths);
                 self.next_question(window, cx);
+                return;
+            }
+            Question::RunProgram {
+                path,
+                launcher,
+                action,
+            } => {
+                let (path, launcher, action) = (path.clone(), *launcher, action.clone());
+                self.next_question(window, cx);
+                if let Err(error) = launch::allow_running(&path) {
+                    self.error = Some(format!("{}: {error}", path.display()).into());
+                    cx.notify();
+                    return;
+                }
+                self.run_program(&path, launcher, action, window, cx);
+                // Its name and its trust have both changed.
+                self.refresh(cx);
                 return;
             }
             Question::NetworkDrive { input, .. } => {
@@ -1892,6 +1990,15 @@ impl Files {
         if count > 0 {
             entries.push(MenuEntry::new(label("open"), Open));
             // A file chooser picks files; it does not launch them.
+            if self.chooser.is_none()
+                && let Some(path) = self.selected_launcher()
+            {
+                entries.extend(
+                    launch::actions(&path)
+                        .into_iter()
+                        .map(|(id, name)| MenuEntry::new(name, RunLauncherAction { id })),
+                );
+            }
             if self.only_archives_selected() {
                 entries.push(MenuEntry::new(label("extract-here"), ExtractHere));
                 entries.push(MenuEntry::new(label("extract-to"), ExtractTo));
@@ -2155,7 +2262,7 @@ impl Files {
                     MODIFIED => row.modified_text.clone().into(),
                     SIZE => row.size_text.clone().into(),
                     FOLDER => row.folder.clone().into(),
-                    _ => row.name.clone().into(),
+                    _ => row.shown().to_owned().into(),
                 }
             },
         )
@@ -2593,6 +2700,9 @@ impl Files {
             .clear_recents(window, cx));
         let div = div.on_action(cx.listener(|f, action: &RunContextAction, window, cx| {
             f.run_context_action(action.index, window, cx);
+        }));
+        let div = div.on_action(cx.listener(|f, action: &RunLauncherAction, window, cx| {
+            f.run_launcher_action(&action.id, window, cx);
         }));
         on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
     }

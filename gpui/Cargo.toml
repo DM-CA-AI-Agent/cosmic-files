@@ -4,20 +4,19 @@ version = "1.12.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "COSMIC Files on GPUI. Becomes cosmic-files once it can do what the libcosmic app does."
+description = "COSMIC Files"
 
 [dependencies]
 cosmic-files = { path = ".." }
-# The file manager service, as the libcosmic applet offers it.
+# The file manager service, as upstream's applet offers it.
 zbus = { version = "6", features = ["tokio-multithread"] }
-# Only for the image handles the thumbnailer returns.
-cosmic = { git = "https://github.com/pop-os/libcosmic.git", package = "libcosmic", default-features = false }
 # `cosmic-gpui` lives in cosmic-epoch-gpui, so this builds from inside that checkout.
 cosmic-gpui = { path = "../../cosmic-gpui" }
 gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61" }
 gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61", features = ["font-kit", "wayland", "x11"] }
 compio = { version = "0.19", default-features = false, features = ["macros", "polling", "runtime"] }
 dirs = "7.0.0"
+freedesktop-desktop-entry = "0.8"
 futures = "0.3"
 glob = "0.3"
 icu = "2.4.0"
@@ -29,6 +28,7 @@ log.workspace = true
 open = "5.4.5"
 recently-used-xbel = "1.2.0"
 url = "2.5"
+xdg = "3.0"
 
 [dev-dependencies]
 tempfile = "3"

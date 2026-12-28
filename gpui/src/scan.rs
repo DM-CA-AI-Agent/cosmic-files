@@ -3,6 +3,7 @@
 //! Reads a location with the file manager's own scanner and turns the result into rows.
 //! This blocks, so it runs on the background executor.
 
+use crate::launch::{LAUNCHER, trusted};
 use std::path::Path;
 
 use cosmic_files::{
@@ -43,14 +44,34 @@ fn folder_icon(path: Option<&Path>) -> &'static str {
 fn row(item: &Item, location: &Location) -> Row {
     let path = item.path_opt().cloned();
     let is_dir = item.metadata.is_dir();
-    let icon = if is_dir {
+    // A launcher or a drive brings an icon of its own, though a launcher that is
+    // not trusted may not choose how it looks.
+    let launcher = item.mime.essence_str() == LAUNCHER;
+    let is_trusted = launcher && path.as_deref().is_some_and(trusted);
+    let own = item
+        .icon
+        .as_deref()
+        .filter(|_| !launcher || is_trusted)
+        .and_then(|icon| {
+            let path = Path::new(icon);
+            if path.is_absolute() {
+                path.exists().then(|| path.to_path_buf())
+            } else {
+                lookup_icon(icon)
+            }
+        });
+    let icon = if let Some(own) = own {
+        Some(own)
+    } else if is_dir {
         lookup_icon(folder_icon(path.as_deref())).or_else(|| lookup_icon("folder"))
     } else {
         lookup_icon(&item.mime.essence_str().replace('/', "-"))
             .or_else(|| lookup_icon("text-x-generic"))
     };
     let size = item.metadata.file_size();
+    let title = is_trusted.then(|| item.display_name.replace('\u{200B}', ""));
     Row {
+        title,
         name: item.name.clone(),
         // A trashed file's path is where it was, not somewhere it can be opened.
         path: (*location != Location::Trash).then_some(path).flatten(),

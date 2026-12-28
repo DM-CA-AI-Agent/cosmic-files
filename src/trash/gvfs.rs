@@ -8,10 +8,11 @@ use std::time::{Duration, SystemTime};
 
 use crate::config::IconSizes;
 use crate::err_str;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, SearchItem, folder_icon};
+use crate::item::{DirSize, Item, ItemMetadata, ItemThumbnail, SearchItem};
 use crate::location::Location;
-use crate::mime_icon::{mime_for_path, mime_icon};
+use crate::mime_icon::mime_for_path;
 use crate::trash::{Trash, TrashExt, TrashItemSize, trash_files_dir};
+use mime_guess::Mime;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TrashItem {
@@ -78,7 +79,7 @@ pub fn trash_file() -> gio::File {
     gio::File::for_uri("trash:///")
 }
 
-pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconSizes) -> Item {
+pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, _sizes: IconSizes) -> Item {
     let name = entry.name.to_string_lossy().to_string();
     let display_name = Item::display_name(&name);
 
@@ -102,24 +103,11 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
         };
     }
 
-    let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = match size {
-        TrashItemSize::Entries(_) => (
-            //TODO: make this a static
-            "inode/directory".parse().unwrap(),
-            folder_icon(&entry.original_path, sizes.grid()),
-            folder_icon(&entry.original_path, sizes.list()),
-            folder_icon(&entry.original_path, sizes.list_condensed()),
-        ),
-        TrashItemSize::Bytes(_) => {
-            // This passes remote = true so it does not read from the original path
-            let mime = mime_for_path(&entry.original_path, None, true);
-            (
-                mime.clone(),
-                mime_icon(mime.clone(), sizes.grid()),
-                mime_icon(mime.clone(), sizes.list()),
-                mime_icon(mime, sizes.list_condensed()),
-            )
-        }
+    let mime: Mime = match size {
+        //TODO: make this a static
+        TrashItemSize::Entries(_) => "inode/directory".parse().unwrap(),
+        // This passes remote = true so it does not read from the original path
+        TrashItemSize::Bytes(_) => mime_for_path(&entry.original_path, None, true),
     };
 
     let path_opt = location_opt.as_ref().and_then(Location::path_opt);
@@ -139,12 +127,9 @@ pub fn item_from_trash_entry(entry: TrashItem, size: TrashItemSize, sizes: IconS
         location_opt,
         image_dimensions,
         mime,
-        icon_handle_grid,
-        icon_handle_list,
-        icon_handle_list_condensed,
+        icon: None,
         thumbnail_opt: (!can_thumbnail).then_some(ItemThumbnail::NotImage),
         dir_size: DirSize::NotDirectory,
-        state: ItemState::default(),
     }
 }
 

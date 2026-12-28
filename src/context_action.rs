@@ -70,11 +70,3 @@ impl ContextActionPreset {
         }
     }
 }
-
-pub fn run(actions: &[ContextActionPreset], action: usize, paths: &[PathBuf]) {
-    if let Some(preset) = actions.get(action) {
-        preset.run(paths);
-    } else {
-        log::warn!("invalid context action index `{action}`");
-    }
-}

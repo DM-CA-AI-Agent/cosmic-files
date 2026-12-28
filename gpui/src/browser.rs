@@ -22,6 +22,8 @@ pub const SIZE: usize = 3;
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     pub name: String,
+    /// The name a trusted launcher gives itself, shown in place of the file's.
+    pub title: Option<String>,
     /// `None` for entries that are not on a file system, such as trashed files.
     pub path: Option<PathBuf>,
     pub is_dir: bool,
@@ -38,6 +40,13 @@ pub struct Row {
     pub trash: Option<TrashItem>,
     /// Set for entries of a network location, which are browsed by URI.
     pub network: Option<Location>,
+}
+
+impl Row {
+    /// What the views call it. Everything that acts on the file uses `name`.
+    pub fn shown(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// The order of two rows. Folders always come first; `descending` only reverses the
@@ -381,6 +390,7 @@ mod tests {
 
     fn row(name: &str, is_dir: bool, size: u64) -> Row {
         Row {
+            title: None,
             name: name.into(),
             path: Some(PathBuf::from("/x").join(name)),
             is_dir,

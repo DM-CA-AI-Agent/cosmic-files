@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Removable and network drives, from the same mounter the libcosmic app uses.
+//! Removable and network drives, from the same mounter upstream COSMIC Files uses.
 
 use cosmic_files::{
     location::Location,

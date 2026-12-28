@@ -191,6 +191,7 @@ pub(crate) fn outcome(
     match selected {
         [
             Row {
+                title: None,
                 is_dir: true,
                 path: Some(path),
                 ..
@@ -206,6 +207,7 @@ mod tests {
 
     fn row(name: &str, mime: &str, is_dir: bool) -> Row {
         Row {
+            title: None,
             name: name.into(),
             mime: mime.into(),
             path: Some(Path::new("/x").join(name)),

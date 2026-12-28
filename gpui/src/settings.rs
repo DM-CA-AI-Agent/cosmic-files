@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The settings panel, on the same settings the libcosmic app keeps.
+//! The settings panel, on the same settings upstream COSMIC Files keeps.
 
 use cosmic_files::config::{AppTheme, Config, TypeToSearch};
 use cosmic_gpui::{CosmicTheme, Mode, caption, heading, icon_button, rgba, scroll, switch};

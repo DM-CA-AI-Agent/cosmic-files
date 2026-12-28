@@ -70,7 +70,7 @@ impl Files {
                     .when_some(plate.filter(|_| !selected), |name, plate| name.bg(plate))
                     .text_center()
                     .line_clamp(2)
-                    .child(row.name.clone()),
+                    .child(row.shown().to_owned()),
             )
             .on_click(
                 cx.listener(move |files, event: &gpui::ClickEvent, window, cx| {

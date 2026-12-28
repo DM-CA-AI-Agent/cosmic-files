@@ -1,14 +1,12 @@
-use cosmic::widget;
 use image::{DynamicImage, ImageReader};
 use mime_guess::mime;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 use crate::format_size;
 use crate::item::ItemMetadata;
-use crate::large_image::{exceeds_memory_limit, should_use_tiling};
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
 
@@ -18,26 +16,21 @@ const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024; // 256 KiB
 /// Maximum file size (bytes) to attempt text preview; files larger than this are skipped entirely.
 const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MiB
 
-#[derive(Debug)]
+/// What there is to show of a file's content.
+#[derive(Clone, Debug)]
 pub enum ItemThumbnail {
     NotImage,
-    Image(widget::image::Handle, Option<(u32, u32)>),
-    Svg(widget::svg::Handle),
-    Text(widget::text_editor::Content),
+    /// A picture on disk, and the original's size in pixels when that is known.
+    Image(PathBuf, Option<(u32, u32)>),
+    /// A vector image, which is its own thumbnail.
+    Svg(PathBuf),
+    /// The start of a text file.
+    Text(String),
 }
 
-impl Clone for ItemThumbnail {
-    fn clone(&self) -> Self {
-        match self {
-            Self::NotImage => Self::NotImage,
-            Self::Image(handle, size_opt) => Self::Image(handle.clone(), *size_opt),
-            Self::Svg(handle) => Self::Svg(handle.clone()),
-            // Content cannot be cloned simply
-            Self::Text(content) => {
-                Self::Text(widget::text_editor::Content::with_text(&content.text()))
-            }
-        }
-    }
+/// Whether decoding a picture this big would take more than `max_mem` megabytes.
+fn exceeds_memory_limit(width: u32, height: u32, max_mem: u64) -> bool {
+    u64::from(width) * u64::from(height) * 4 > max_mem * 1000 * 1000
 }
 
 impl ItemThumbnail {
@@ -62,10 +55,7 @@ impl ItemThumbnail {
                         Err(_) => size.map(|s| (s.pixel_size(), s.pixel_size())),
                     };
 
-                    return Self::Image(
-                        widget::image::Handle::from_path(thumbnail_path),
-                        original_dims,
-                    );
+                    return Self::Image(thumbnail_path.to_path_buf(), original_dims);
                 }
                 CachedThumbnail::Failed => {
                     if mime.type_() != mime::IMAGE {
@@ -118,13 +108,6 @@ impl ItemThumbnail {
                         );
                         false
                     } else {
-                        if should_use_tiling(width, height) {
-                            log::info!(
-                                "Large image {}x{} detected, will use GPU tiling for display",
-                                width,
-                                height
-                            );
-                        }
                         true
                     }
                 }
@@ -173,7 +156,7 @@ impl ItemThumbnail {
                     match cacher.update_with_image(dyn_img) {
                         Ok(thumb_path) => {
                             return Self::Image(
-                                widget::image::Handle::from_path(thumb_path),
+                                thumb_path.to_path_buf(),
                                 Some((img_width, img_height)),
                             );
                         }
@@ -181,19 +164,6 @@ impl ItemThumbnail {
                             log::warn!("cacher failed to decode {}: {}", path.display(), err);
                         }
                     }
-                } else {
-                    // Fallback for when thumbnail cacher isn't available.
-                    let thumbnail = dyn_img
-                        .thumbnail(thumbnail_size, thumbnail_size)
-                        .into_rgba8();
-                    return Self::Image(
-                        widget::image::Handle::from_rgba(
-                            thumbnail.width(),
-                            thumbnail.height(),
-                            thumbnail.into_raw(),
-                        ),
-                        Some((img_width, img_height)),
-                    );
                 }
             }
         }
@@ -206,12 +176,15 @@ impl ItemThumbnail {
         if let Some((item_thumbnail, temp_file)) =
             Self::generate_thumbnail_external(path, &mime, thumbnail_size, thumbnail_dir)
         {
-            if let Ok(cache) = thumbnail_cacher
-                && let Err(err) = cache.update_with_temp_file(temp_file)
-            {
-                log::warn!("failed to update cache for {}: {}", path.display(), err);
+            if let Ok(cache) = &thumbnail_cacher {
+                match cache.update_with_temp_file(temp_file) {
+                    Ok(path) => return Self::Image(path.to_path_buf(), item_thumbnail),
+                    Err(err) => {
+                        log::warn!("failed to update cache for {}: {}", path.display(), err);
+                    }
+                }
             }
-            return item_thumbnail;
+            return Self::NotImage;
         }
 
         tried_supported_file = tried_supported_file || !thumbnailer(&mime).is_empty();
@@ -222,17 +195,8 @@ impl ItemThumbnail {
             && mime.subtype() == mime::SVG
             && check_size("svg", 8 * 1000 * 1000)
         {
-            tried_supported_file = true;
-            // Try built-in svg thumbnailer
-            match fs::read(path) {
-                Ok(data) => {
-                    //TODO: validate SVG data
-                    return Self::Svg(widget::svg::Handle::from_memory(data));
-                }
-                Err(err) => {
-                    log::warn!("failed to read {}: {}", path.display(), err);
-                }
-            }
+            // The front end draws a vector image itself, from the file.
+            return Self::Svg(path.to_path_buf());
         } else if mime.type_() == mime::TEXT && check_size("text", TEXT_PREVIEW_MAX_FILE_BYTES) {
             tried_supported_file = true;
             if size > 0 {
@@ -255,7 +219,7 @@ impl ItemThumbnail {
                             }
                         };
                         if !text.is_empty() {
-                            return Self::Text(widget::text_editor::Content::with_text(&text));
+                            return Self::Text(text);
                         }
                     }
                     Err(err) => {
@@ -288,7 +252,7 @@ impl ItemThumbnail {
         mime: &mime::Mime,
         thumbnail_size: u32,
         thumbnail_dir: Option<&Path>,
-    ) -> Option<(Self, NamedTempFile)> {
+    ) -> Option<(Option<(u32, u32)>, NamedTempFile)> {
         // Try external thumbnailers
         for thumbnailer in thumbnailer(mime) {
             let is_evince = thumbnailer.exec.starts_with("evince-thumbnailer ");
@@ -330,18 +294,8 @@ impl ItemThumbnail {
                             .and_then(ImageReader::with_guessed_format)
                         {
                             Ok(reader) => match reader.decode().map(DynamicImage::into_rgba8) {
-                                Ok(image) => {
-                                    return Some((
-                                        Self::Image(
-                                            widget::image::Handle::from_rgba(
-                                                image.width(),
-                                                image.height(),
-                                                image.into_raw(),
-                                            ),
-                                            None,
-                                        ),
-                                        file,
-                                    ));
+                                Ok(_) => {
+                                    return Some((None, file));
                                 }
                                 Err(err) => {
                                     log::warn!("failed to decode {}: {}", path.display(), err);
