@@ -1,5 +1,5 @@
-use cosmic::iced::futures::{future::BoxFuture, stream::BoxStream};
 use cosmic::iced::Subscription;
+use cosmic::iced::futures::{future::BoxFuture, stream::BoxStream};
 use cosmic::{Task, widget};
 use std::collections::BTreeMap;
 use std::fmt;
