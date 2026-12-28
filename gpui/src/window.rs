@@ -91,7 +91,7 @@ actions!(
     ]
 );
 
-const CONTEXT: &str = "Files";
+pub(crate) const CONTEXT: &str = "Files";
 /// The width of the sidebar.
 const SIDEBAR: f32 = 200.0;
 /// The extra column of search results.
@@ -140,7 +140,7 @@ fn title(location: &Location) -> SharedString {
         Location::Recents => text("recents"),
         Location::Trash => text("trash"),
         Location::Path(path) if path.parent().is_none() => "/".into(),
-        Location::Path(path) => folder_name(path).0.into(),
+        Location::Path(path) | Location::Desktop(path, ..) => folder_name(path).0.into(),
         other => other.to_string().into(),
     }
 }
@@ -183,19 +183,19 @@ pub struct Files {
     pub(crate) browser: Browser,
     /// The rows as last arranged, shared with the table's callbacks.
     pub(crate) shown: Arc<[Row]>,
-    focus: FocusHandle,
-    dialog_focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
+    pub(crate) dialog_focus: FocusHandle,
     pub(crate) scroll: UniformListScrollHandle,
     error: Option<SharedString>,
     /// `None` when the operation thread could not be started.
     runner: Option<Runner>,
     running: Vec<Running>,
     next_id: u64,
-    question: Option<Question>,
+    pub(crate) question: Option<Question>,
     /// Questions that came while another was open.
     waiting: VecDeque<Question>,
     clip: Option<Clip>,
-    menu: Entity<MenuState>,
+    pub(crate) menu: Entity<MenuState>,
     chooser: Option<Chooser>,
     search: Option<Search>,
     config: Config,
@@ -454,6 +454,11 @@ impl Files {
     }
 
     fn go_to(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        // The desktop stays where it is; somewhere else gets a window of its own.
+        if self.is_desktop() {
+            crate::open_window(location, cx);
+            return;
+        }
         if self.browser.go_to(location) {
             self.navigated(window, cx);
         }
@@ -567,6 +572,10 @@ impl Files {
             return;
         };
         let Some(path) = row.path.clone() else {
+            // The only folder without a path is the desktop's trash icon.
+            if row.is_dir && self.is_desktop() {
+                self.go_to(Location::Trash, window, cx);
+            }
             return;
         };
         if row.is_dir {
@@ -640,7 +649,7 @@ impl Files {
     /// The folder new files would go to, if the location is one.
     fn folder(&self) -> Option<PathBuf> {
         match self.browser.location() {
-            Location::Path(path) => Some(path.clone()),
+            Location::Path(path) | Location::Desktop(path, ..) => Some(path.clone()),
             _ => None,
         }
     }
@@ -950,7 +959,15 @@ impl Files {
         self.start(operation, window, cx);
     }
 
+    fn is_desktop(&self) -> bool {
+        matches!(self.browser.location(), Location::Desktop(..))
+    }
+
     fn row_step(&self) -> isize {
+        // The desktop runs in columns, so down is the next one.
+        if self.is_desktop() {
+            return 1;
+        }
         match self.view {
             View::List => 1,
             View::Grid => self.columns as isize,
@@ -963,7 +980,9 @@ impl Files {
 
     /// Left and right mean something only in the grid.
     fn step_across(&mut self, by: isize, extend: bool, cx: &mut Context<Self>) {
-        if self.view == View::Grid {
+        if self.is_desktop() {
+            self.step(by * self.columns as isize, extend, cx);
+        } else if self.view == View::Grid {
             self.step(by, extend, cx);
         }
     }
@@ -1195,7 +1214,7 @@ impl Files {
         cx.notify();
     }
 
-    fn menu_entries(&self) -> Vec<MenuEntry> {
+    pub(crate) fn menu_entries(&self) -> Vec<MenuEntry> {
         let count = self.browser.selected_count();
         let mut entries = Vec::new();
         if *self.browser.location() == Location::Trash {
@@ -1259,8 +1278,15 @@ impl Files {
             entries.push(MenuEntry::new(label(id), ToggleFavorite));
         }
         entries.push(MenuEntry::Divider);
-        entries.push(MenuEntry::new(label("list-view"), ListView).checked(self.view == View::List));
-        entries.push(MenuEntry::new(label("grid-view"), GridView).checked(self.view == View::Grid));
+        // The desktop has only the one arrangement.
+        if !self.is_desktop() {
+            entries.push(
+                MenuEntry::new(label("list-view"), ListView).checked(self.view == View::List),
+            );
+            entries.push(
+                MenuEntry::new(label("grid-view"), GridView).checked(self.view == View::Grid),
+            );
+        }
         entries.push(MenuEntry::new(label("select-all"), SelectAll));
         entries.push(
             MenuEntry::new(label("show-hidden-files"), ToggleHidden)
@@ -1456,8 +1482,53 @@ impl Files {
     }
 }
 
+impl Files {
+    /// Running operations and the last failure.
+    pub(crate) fn status(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let operations = self.running.iter().map(|running| {
+            let controller = running.controller.clone();
+            let ratio = controller.progress();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(caption(
+                            running.operation.pending_text(ratio, controller.state()),
+                        ))
+                        .child(progress_bar(ratio, cx)),
+                )
+                .child(
+                    Button::new(("cancel-operation", running.id as usize), text("cancel"))
+                        .tab_index(0)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            controller.cancel();
+                            cx.notify();
+                        })),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .children(operations)
+            .children(self.error.clone().map(|error| div().child(error)))
+    }
+}
+
 impl Render for Files {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_desktop() {
+            return self.render_desktop(window, cx);
+        }
         let location = self.browser.location().clone();
 
         let navigation = div()
@@ -1527,42 +1598,7 @@ impl Render for Files {
                 .into_any_element()
         };
 
-        let operations = self.running.iter().map(|running| {
-            let controller = running.controller.clone();
-            let ratio = controller.progress();
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(caption(
-                            running.operation.pending_text(ratio, controller.state()),
-                        ))
-                        .child(progress_bar(ratio, cx)),
-                )
-                .child(
-                    Button::new(("cancel-operation", running.id as usize), text("cancel"))
-                        .tab_index(0)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            controller.cancel();
-                            cx.notify();
-                        })),
-                )
-        });
-        let status = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .children(operations)
-            .children(self.error.clone().map(|error| div().child(error)));
+        let status = self.status(cx);
 
         let browser = div()
             .flex()
@@ -1629,12 +1665,13 @@ impl Render for Files {
             .children(context_menu(&self.menu, self.menu_entries(), window, cx))
             .children(dialog)
             .children(resize_edges(window))
+            .into_any_element()
     }
 }
 
 impl Files {
     /// The keyboard and menu commands. None of them act while a question is open.
-    fn actions(&self, div: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn actions(&self, div: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         macro_rules! on {
             ($div:expr, $action:ty, $run:expr) => {
                 $div.on_action(cx.listener(|files, _: &$action, window, cx| {
