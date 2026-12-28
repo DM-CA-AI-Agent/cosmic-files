@@ -6,6 +6,7 @@ mod browser;
 pub mod chooser;
 mod desktop;
 mod dialog;
+mod dnd;
 mod grid;
 mod ops;
 mod places;

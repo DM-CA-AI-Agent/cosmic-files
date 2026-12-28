@@ -27,15 +27,16 @@ use cosmic_gpui::{
 };
 use futures::{StreamExt, channel::oneshot};
 use gpui::{
-    App, ClipboardItem, ClipboardKind, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyBinding, MouseButton, Pixels, Point, Render, ScrollStrategy, SharedString, Subscription,
-    Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    App, ClipboardItem, ClipboardKind, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    IntoElement, KeyBinding, MouseButton, Pixels, Point, Render, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
 };
 
 use crate::{
     browser::{Browser, Keep, MODIFIED, Row, SIZE},
     chooser::{self, ChooserSettings, Outcome, Selection, matcher, outcome, plain_label},
     dialog::{Naming, Question},
+    dnd::{self, Dragged},
     ops::{Event, Runner},
     places::{is_favorite, places, toggle_favorite},
     properties::{Properties, folder_size, size_line, with_permission},
@@ -194,6 +195,8 @@ pub struct Files {
     /// The tab on screen.
     pub(crate) browser: Browser,
     tabs: Tabs<Browser>,
+    /// The selected files as a drag would take them, refreshed on each draw.
+    pub(crate) selection: Dragged,
     /// The rows as last arranged, shared with the table's callbacks.
     pub(crate) shown: Arc<[Row]>,
     pub(crate) focus: FocusHandle,
@@ -251,6 +254,7 @@ impl Files {
         let mut files = Self {
             browser,
             tabs: Tabs::default(),
+            selection: Dragged(Arc::from([])),
             shown: Arc::from([]),
             focus,
             dialog_focus: cx.focus_handle(),
@@ -536,11 +540,18 @@ impl Files {
         let theme = CosmicTheme::get(cx);
         let lit = rgba(theme.background(false).component.hover);
         let active = self.tabs.active();
-        let titles: Vec<SharedString> = self
+        let tabs: Vec<(SharedString, Option<PathBuf>)> = self
             .tabs
             .all(&self.browser)
-            .map(|browser| title(browser.location()))
+            .map(|browser| {
+                let folder = match browser.location() {
+                    Location::Path(path) => Some(path.clone()),
+                    _ => None,
+                };
+                (title(browser.location()), folder)
+            })
             .collect();
+        let this = cx.weak_entity();
         let bar = div()
             .flex()
             .flex_none()
@@ -548,34 +559,36 @@ impl Files {
             .px(px(8.0))
             .pb(px(4.0));
         Some(
-            bar.children(titles.into_iter().enumerate().map(|(index, name)| {
-                div()
-                    .id(("tab", index))
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(220.0))
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(2.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .when(index == active, |tab| tab.bg(lit))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_tab(index, window, cx);
-                    }))
-                    .child(div().truncate().child(name))
-                    .child(
-                        div()
-                            .id(("close-tab", index))
-                            .child("\u{d7}")
-                            .on_click(cx.listener(move |this, _, window, cx| {
+            bar.children(tabs.into_iter().enumerate().map(|(index, (name, folder))| {
+                let tab =
+                    div()
+                        .id(("tab", index))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(px(220.0))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(2.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .when(index == active, |tab| tab.bg(lit))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_tab(index, window, cx);
+                        }))
+                        .child(div().truncate().child(name))
+                        .child(div().id(("close-tab", index)).child("\u{d7}").on_click(
+                            cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(index, window, cx);
-                            })),
-                    )
+                            }),
+                        ));
+                match folder {
+                    Some(folder) => dnd::target(tab, folder, this.clone()),
+                    None => tab,
+                }
             })),
         )
     }
@@ -1056,14 +1069,31 @@ impl Files {
             return;
         };
         if goes_into_itself(&clip.paths, &to) {
-            self.error = Some(text("failed"));
-            cx.notify();
+            self.fail(text("failed"), cx);
             return;
         }
         let (paths, cut) = (clip.paths.clone(), clip.cut);
-        let operation = if cut {
+        if cut {
             // Cut files can be pasted once: after that they are somewhere else.
             self.clip = None;
+        }
+        self.copy_or_move(paths, to, cut, window, cx);
+    }
+
+    pub(crate) fn fail(&mut self, error: SharedString, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+
+    pub(crate) fn copy_or_move(
+        &mut self,
+        paths: Vec<PathBuf>,
+        to: PathBuf,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let operation = if cut {
             Operation::Move {
                 paths,
                 to,
@@ -1073,6 +1103,10 @@ impl Files {
             Operation::Copy { paths, to }
         };
         self.start(operation, window, cx);
+    }
+
+    pub(crate) fn is_choosing(&self) -> bool {
+        self.chooser.is_some()
     }
 
     fn is_desktop(&self) -> bool {
@@ -1615,6 +1649,15 @@ impl Files {
             .filter(|&i| self.browser.is_selected(i))
             .collect();
         let pictures = self.pictures.clone();
+        // A file chooser only picks, so nothing is dragged in one.
+        let drag = self.chooser.is_none().then(|| {
+            (
+                self.shown.clone(),
+                marked.clone(),
+                self.selection.clone(),
+                cx.weak_entity(),
+            )
+        });
         Table::new(
             "files",
             columns,
@@ -1637,6 +1680,15 @@ impl Files {
             pictures.get(row).or_else(|| row.icon.clone())
         })
         .highlight(move |row| marked.contains(&row))
+        .decorate_row(move |index, element| {
+            let Some((rows, marked, selection, files)) = &drag else {
+                return element;
+            };
+            match rows.get(index) {
+                Some(row) => dnd::wire(element, row, marked.contains(&index), selection, files),
+                None => element,
+            }
+        })
         .track_scroll(&self.scroll)
         .on_select(move |row, window, cx| {
             select.update(cx, |files, cx| files.clicked(row, window, cx));
@@ -1706,6 +1758,12 @@ impl Files {
 
 impl Render for Files {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.selection = Dragged(
+            self.browser
+                .selection()
+                .filter_map(|row| Some((row.path.clone()?, row.is_dir)))
+                .collect(),
+        );
         if self.is_desktop() {
             return self.render_desktop(window, cx);
         }
@@ -1751,12 +1809,21 @@ impl Render for Files {
         let mut sidebar = Vec::new();
         for (index, entry) in places(&self.config).into_iter().enumerate() {
             let place = entry.location;
+            let entry_location = place.clone();
             let item = NavItem::new(("place", index), entry.label)
                 .active(place == location)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.go_to(place.clone(), window, cx)),
                 );
-            sidebar.push(item);
+            let folder = match &entry_location {
+                Location::Path(path) if self.chooser.is_none() => Some(path.clone()),
+                _ => None,
+            };
+            let item = div().id(("place-drop", index)).child(item);
+            sidebar.push(match folder {
+                Some(folder) => dnd::target(item, folder, cx.weak_entity()),
+                None => item,
+            });
         }
 
         let content = if !self.shown.is_empty() {
@@ -1822,6 +1889,25 @@ impl Render for Files {
                             .flex_1()
                             .min_w_0()
                             .pr(px(8.0))
+                            // Files from elsewhere land in the folder shown.
+                            .when_some(
+                                self.folder().filter(|_| self.chooser.is_none()),
+                                |content, folder| {
+                                    let this = cx.weak_entity();
+                                    content.on_drop(move |dropped: &ExternalPaths, window, cx| {
+                                        let paths = dropped.paths().to_vec();
+                                        let _ = this.update(cx, |files, cx| {
+                                            files.transfer(
+                                                paths,
+                                                folder.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                },
+                            )
                             // Rows stop their own presses, so this is the empty space.
                             .on_mouse_down(
                                 MouseButton::Right,

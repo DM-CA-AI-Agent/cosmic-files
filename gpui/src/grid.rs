@@ -8,7 +8,7 @@ use gpui::{
     px, uniform_list,
 };
 
-use crate::window::Files;
+use crate::{dnd, window::Files};
 
 pub const TILE_WIDTH: f32 = 120.0;
 pub const TILE_HEIGHT: f32 = 128.0;
@@ -34,7 +34,7 @@ impl Files {
         let row = &self.shown[index];
         let picture = self.pictures.get(row).or_else(|| row.icon.clone());
         let selected = self.browser.is_selected(index);
-        div()
+        let tile = div()
             .id(("tile", index))
             .flex()
             .flex_col()
@@ -89,7 +89,12 @@ impl Files {
                     files.browser.click_for_menu(index);
                     files.open_menu(event.position, window, cx);
                 }),
-            )
+            );
+        if self.is_choosing() {
+            tile
+        } else {
+            dnd::wire(tile, row, selected, &self.selection, &cx.weak_entity())
+        }
     }
 
     /// Draws the lines that are on screen, `self.columns` tiles to a line.
