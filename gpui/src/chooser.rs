@@ -10,9 +10,10 @@
 
 use std::path::{Path, PathBuf};
 
-use cosmic_files::{
-    dialog::{DialogChoice, DialogFilter, DialogFilterPattern, DialogKind},
-    location::Location,
+use cosmic_files::location::Location;
+// What a caller needs to fill in the settings and read the answer.
+pub use cosmic_files::dialog::{
+    DialogChoice, DialogChoiceOption, DialogFilter, DialogFilterPattern, DialogKind,
 };
 use futures::channel::oneshot;
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
