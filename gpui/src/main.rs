@@ -9,7 +9,7 @@ use std::{
 };
 
 use cosmic_files_gpui::Location;
-use cosmic_gpui::{CosmicTheme, Mode};
+use cosmic_gpui::CosmicTheme;
 use gpui::{App, QuitMode};
 
 /// The place an argument names: a path, a `file:` address, or one of the views.
@@ -67,7 +67,7 @@ fn main() {
     gpui_platform::application()
         .with_quit_mode(quit)
         .run(move |cx: &mut App| {
-            CosmicTheme::set_mode(Mode::System, cx);
+            CosmicTheme::set_mode(cosmic_files_gpui::theme_mode(), cx);
             CosmicTheme::follow_changes(cx);
             cosmic_files_gpui::init(cx);
             if desktop {

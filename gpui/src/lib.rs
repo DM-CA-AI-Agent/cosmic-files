@@ -14,6 +14,7 @@ mod properties;
 mod rules;
 mod scan;
 mod search;
+mod settings;
 mod tabs;
 mod text;
 mod thumbs;
@@ -28,6 +29,8 @@ pub use desktop::open_desktop;
 pub use window::Files;
 
 /// Loads the translations and binds the keys. Call once before opening a window.
+pub use settings::theme_mode;
+
 pub fn init(cx: &mut gpui::App) {
     cosmic_files::localize::localize();
     window::bind_keys(cx);

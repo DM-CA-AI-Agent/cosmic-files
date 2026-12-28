@@ -75,7 +75,7 @@ impl Files {
             .on_click(
                 cx.listener(move |files, event: &gpui::ClickEvent, window, cx| {
                     if event.click_count() == 2 {
-                        files.open(index, window, cx);
+                        files.activated(index, window, cx);
                     } else {
                         files.clicked(index, window, cx);
                     }

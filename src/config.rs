@@ -8,6 +8,7 @@ use cosmic::cosmic_config::cosmic_config_derive::CosmicConfigEntry;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::Subscription;
 use cosmic::{Application, theme};
+use cosmic_config::ConfigSet as _;
 use serde::{Deserialize, Serialize};
 
 use crate::FxOrderMap;
@@ -220,13 +221,40 @@ impl Config {
         let (handler, mut config) = Self::load();
         let before = config.clone();
         change(&mut config);
-        if let Some(handler) = handler
-            && config != before
-            && let Err(err) = config.write_entry(&handler)
-        {
-            log::error!("failed to save settings: {err}");
+        if let Some(handler) = handler {
+            config.write_changes(&before, &handler);
         }
         config
+    }
+
+    /// Writes only the keys that differ from `before`. `write_entry` would write
+    /// them all, replacing any that could not be read with their defaults.
+    fn write_changes(&self, before: &Self, handler: &cosmic_config::Config) {
+        macro_rules! write {
+            ($($key:ident),+) => {
+                // Stops compiling when a setting is added and not listed here.
+                let Self { $($key),+ } = self;
+                $(
+                    if *$key != before.$key
+                        && let Err(err) = handler.set(stringify!($key), $key)
+                    {
+                        log::error!("failed to save {}: {err}", stringify!($key));
+                    }
+                )+
+            };
+        }
+        write!(
+            app_theme,
+            dialog,
+            desktop,
+            context_actions,
+            thumb_cfg,
+            favorites,
+            show_details,
+            show_recents,
+            tab,
+            type_to_search
+        );
     }
 
     pub fn load() -> (Option<cosmic_config::Config>, Self) {

@@ -2,14 +2,14 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use cosmic_files::{
     archive::{ArchiveType, SUPPORTED_ARCHIVE_TYPES},
-    config::Config,
+    config::{Config, TypeToSearch},
     dialog::{DialogChoice, DialogKind},
     item::folder_name,
     location::{Location, SearchLocation},
@@ -28,8 +28,9 @@ use cosmic_gpui::{
 use futures::{StreamExt, channel::oneshot};
 use gpui::{
     App, ClipboardItem, ClipboardKind, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    IntoElement, KeyBinding, MouseButton, Pixels, Point, Render, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*,
+    px,
 };
 
 use crate::{
@@ -95,7 +96,9 @@ actions!(
         CloseTab,
         NextTab,
         PreviousTab,
-        OpenInNewTab
+        OpenInNewTab,
+        ToggleSettings,
+        EditLocation
     ]
 );
 
@@ -140,11 +143,36 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", SelectRight, context),
         KeyBinding::new("shift-left", ExtendLeft, context),
         KeyBinding::new("shift-right", ExtendRight, context),
+        KeyBinding::new("ctrl-,", ToggleSettings, context),
+        KeyBinding::new("ctrl-l", EditLocation, context),
         KeyBinding::new("ctrl-t", NewTab, context),
         KeyBinding::new("ctrl-w", CloseTab, context),
         KeyBinding::new("ctrl-tab", NextTab, context),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, context),
     ]);
+}
+
+/// How long typing may pause before the next letter starts a new name.
+const PREFIX_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// The path that was typed: from the home folder if it starts with `~`, and from
+/// the folder shown if it is relative.
+fn typed_path(typed: &str, home: Option<PathBuf>, shown: Option<PathBuf>) -> Option<PathBuf> {
+    if typed.is_empty() {
+        return None;
+    }
+    if typed == "~" {
+        return home;
+    }
+    if let Some(rest) = typed.strip_prefix("~/") {
+        return Some(home?.join(rest));
+    }
+    let path = Path::new(typed);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(shown?.join(path))
+    }
 }
 
 fn title(location: &Location) -> SharedString {
@@ -181,6 +209,12 @@ struct Search {
     _events: Subscription,
 }
 
+/// The box for typing where to go, while it is showing.
+struct LocationBar {
+    input: Entity<TextInput>,
+    _events: Subscription,
+}
+
 /// The extra state of a window that is choosing files for someone.
 struct Chooser {
     kind: DialogKind,
@@ -214,7 +248,11 @@ pub struct Files {
     pub(crate) menu: Entity<MenuState>,
     chooser: Option<Chooser>,
     search: Option<Search>,
-    config: Config,
+    pub(crate) config: Config,
+    pub(crate) settings_open: bool,
+    location_bar: Option<LocationBar>,
+    /// What has been typed to pick a file by name, and when the last of it was.
+    prefix: (String, Instant),
     view: View,
     /// How many columns the grid had when last drawn.
     pub(crate) columns: usize,
@@ -269,6 +307,9 @@ impl Files {
             menu,
             chooser: None,
             search: None,
+            settings_open: false,
+            location_bar: None,
+            prefix: (String::new(), Instant::now()),
             view: config.tab.view,
             config,
             columns: 1,
@@ -478,6 +519,7 @@ impl Files {
             return;
         }
         if self.browser.go_to(location) {
+            self.location_bar = None;
             self.navigated(window, cx);
         }
     }
@@ -591,6 +633,106 @@ impl Files {
                 }
             })),
         )
+    }
+
+    /// A key that no command is bound to, pressed in the list.
+    fn typed(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let held = &event.keystroke.modifiers;
+        if held.control || held.alt || held.platform || held.function {
+            return;
+        }
+        if self.question.is_some() || !self.focus.is_focused(window) {
+            return;
+        }
+        let Some(typed) = event
+            .keystroke
+            .key_char
+            .clone()
+            .filter(|typed| !typed.chars().any(char::is_control))
+        else {
+            return;
+        };
+        if self.config.type_to_search != TypeToSearch::SelectByPrefix && typed.trim().is_empty() {
+            return;
+        }
+        match self.config.type_to_search {
+            TypeToSearch::Recursive => {
+                let term = self.search_term(cx) + &typed;
+                self.find(window, cx);
+                if let Some(search) = &self.search {
+                    search
+                        .input
+                        .clone()
+                        .update(cx, |input, cx| input.set_text(&term, cx));
+                    self.search_changed(window, cx);
+                }
+            }
+            TypeToSearch::EnterPath => {
+                if let Some(folder) = self.folder() {
+                    let path = folder.join(&typed);
+                    self.edit_location(path.to_string_lossy().into_owned(), window, cx);
+                }
+            }
+            TypeToSearch::SelectByPrefix => {
+                if self.prefix.1.elapsed() >= PREFIX_TIMEOUT {
+                    self.prefix.0.clear();
+                }
+                self.prefix.0.push_str(&typed.to_lowercase());
+                self.prefix.1 = Instant::now();
+                let found = self
+                    .shown
+                    .iter()
+                    .position(|row| row.name.to_lowercase().starts_with(&self.prefix.0));
+                if let Some(index) = found {
+                    self.browser.click(index, false, false);
+                    self.reveal(index);
+                    cx.notify();
+                }
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn edit_location(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_desktop() {
+            return;
+        }
+        let input = cx.new(|cx| {
+            let mut input =
+                TextInput::new(text("type-to-search-enter-path"), cx).keep_text_on_escape();
+            input.set_text(&path, cx);
+            input
+        });
+        let events = cx.subscribe_in(&input, window, |files, input, event, window, cx| {
+            if let TextInputEvent::Submitted = event {
+                let typed = input.read(cx).text().to_owned();
+                files.go_to_typed(&typed, window, cx);
+            }
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        self.location_bar = Some(LocationBar {
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn go_to_typed(&mut self, typed: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let path = typed_path(typed, dirs::home_dir(), self.folder());
+        let folder = match &path {
+            Some(path) if path.is_dir() => Some(path.clone()),
+            // A file is shown where it is, not opened.
+            Some(path) if path.is_file() => path.parent().map(Path::to_path_buf),
+            _ => None,
+        };
+        let Some(folder) = folder else {
+            self.fail(text("failed"), cx);
+            return;
+        };
+        self.location_bar = None;
+        window.focus(&self.focus, cx);
+        self.go_to(Location::Path(folder), window, cx);
+        cx.notify();
     }
 
     fn search_term(&self, cx: &App) -> String {
@@ -1515,11 +1657,31 @@ impl Files {
         self.browser.click(row, held.secondary(cx), held.shift);
         self.name_from(row, cx);
         cx.notify();
+        if self.opens_on_one_click() && !held.secondary(cx) && !held.shift {
+            self.open(row, window, cx);
+        }
+    }
+
+    fn opens_on_one_click(&self) -> bool {
+        self.config.tab.single_click && self.chooser.is_none() && !self.is_desktop()
+    }
+
+    /// A double click on a row or tile.
+    pub(crate) fn activated(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The first click has opened it: the row is now something else's.
+        if !self.opens_on_one_click() {
+            self.open(row, window, cx);
+        }
     }
 
     pub(crate) fn sidebar_width(&self) -> f32 {
+        let panel = if self.settings_open {
+            crate::settings::WIDTH
+        } else {
+            0.0
+        };
         // The content's right padding is taken too.
-        SIDEBAR + 8.0
+        SIDEBAR + 8.0 + panel
     }
 
     fn name_from(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -1700,7 +1862,7 @@ impl Files {
             });
         })
         .on_activate(move |row, window, cx| {
-            activate.update(cx, |files, cx| files.open(row, window, cx));
+            activate.update(cx, |files, cx| files.activated(row, window, cx));
         })
         .on_sort(move |sort, _, cx| {
             this.update(cx, |files, cx| {
@@ -1804,7 +1966,15 @@ impl Render for Files {
             .child(
                 icon_button("reload", "view-refresh-symbolic", "⟳", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
-            );
+            )
+            .when(self.chooser.is_none(), |tools| {
+                tools.child(
+                    icon_button("settings", "preferences-system-symbolic", "\u{2699}", cx)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_settings(window, cx);
+                        })),
+                )
+            });
 
         let mut sidebar = Vec::new();
         for (index, entry) in places(&self.config).into_iter().enumerate() {
@@ -1856,6 +2026,7 @@ impl Render for Files {
             .track_focus(&self.focus);
         let browser = self
             .actions(browser, cx)
+            .on_key_down(cx.listener(Self::typed))
             .child(header_bar(
                 self.window_title(),
                 navigation,
@@ -1867,6 +2038,11 @@ impl Render for Files {
                 self.search
                     .as_ref()
                     .map(|search| div().px(px(8.0)).pb(px(8.0)).child(search.input.clone())),
+            )
+            .children(
+                self.location_bar
+                    .as_ref()
+                    .map(|bar| div().px(px(8.0)).pb(px(8.0)).child(bar.input.clone())),
             )
             .children(self.tab_bar(cx))
             .child(
@@ -1917,7 +2093,8 @@ impl Render for Files {
                                 }),
                             )
                             .child(content),
-                    ),
+                    )
+                    .children(self.settings_panel(cx)),
             )
             .child(status)
             .children(self.chooser_bar(cx));
@@ -1981,6 +2158,8 @@ impl Files {
         let div = on!(div, Deselect, |f, window, cx| {
             if f.menu.read(cx).is_open() {
                 f.menu.update(cx, |menu, cx| menu.close(cx));
+            } else if f.location_bar.take().is_some() {
+                window.focus(&f.focus, cx);
             } else if f.search.is_some() {
                 f.close_search(window, cx);
             } else {
@@ -2016,6 +2195,13 @@ impl Files {
         let div = on!(div, PasteFiles, |f, window, cx| f.paste(window, cx));
         let div = on!(div, RestoreFromTrash, |f, window, cx| f.restore(window, cx));
         let div = on!(div, Find, |f, window, cx| f.find(window, cx));
+        let div = on!(div, ToggleSettings, |f, window, cx| f
+            .toggle_settings(window, cx));
+        let div = on!(div, EditLocation, |f, window, cx| {
+            if let Some(folder) = f.folder() {
+                f.edit_location(folder.to_string_lossy().into_owned(), window, cx);
+            }
+        });
         let div = on!(div, ListView, |f, _, cx| f.set_view(View::List, cx));
         let div = on!(div, GridView, |f, _, cx| f.set_view(View::Grid, cx));
         let div = on!(div, OpenWith, |f, window, cx| f.open_with(window, cx));
@@ -2071,5 +2257,26 @@ impl Files {
         if let Some(parent) = self.browser.parent() {
             self.go_to(parent, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_path_tests {
+    use super::*;
+
+    #[test]
+    fn typed_paths_start_at_home_or_the_folder_shown() {
+        let at = |typed: &str| {
+            typed_path(
+                typed,
+                Some(PathBuf::from("/home/me")),
+                Some(PathBuf::from("/tmp")),
+            )
+        };
+        assert_eq!(at("/etc"), Some(PathBuf::from("/etc")));
+        assert_eq!(at("~"), Some(PathBuf::from("/home/me")));
+        assert_eq!(at("~/Music"), Some(PathBuf::from("/home/me/Music")));
+        assert_eq!(at("x"), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(at(""), None);
     }
 }
