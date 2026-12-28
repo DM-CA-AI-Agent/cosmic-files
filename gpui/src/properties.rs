@@ -18,8 +18,15 @@ use gpui::SharedString;
 
 use crate::text::{text, text_with};
 
+/// Who a permission is for, and where their three bits are in a mode.
+pub const PERMISSIONS: [(&str, u32); 3] = [("owner", 6), ("group", 3), ("other", 0)];
+
 pub struct Properties {
     pub name: SharedString,
+    pub path: PathBuf,
+    /// The permissions, unless it is a link: changing a link's would change
+    /// those of whatever it leads to.
+    pub mode: Option<u32>,
     pub lines: Vec<SharedString>,
     /// Folders are measured after the panel opens.
     pub size: SharedString,
@@ -51,11 +58,7 @@ impl Properties {
                 lines.push(text_with(id, name, &format_time(time)));
             }
         }
-        let mode = metadata.permissions().mode();
-        for (who, shift) in [("owner", 6), ("group", 3), ("other", 0)] {
-            let may = text(permission_id(mode >> shift));
-            lines.push(format!("{}: {may}", text(who)).into());
-        }
+        let mode = (!metadata.is_symlink()).then(|| metadata.permissions().mode() & 0o7777);
         let size = if metadata.is_dir() {
             text("calculating")
         } else {
@@ -68,6 +71,8 @@ impl Properties {
                 .to_string_lossy()
                 .into_owned()
                 .into(),
+            path: path.to_path_buf(),
+            mode,
             lines,
             size,
             cancel: Arc::default(),
@@ -94,8 +99,13 @@ fn format_time(time: SystemTime) -> String {
         .unwrap_or_default()
 }
 
+/// `mode` with the three bits at `shift` replaced by `bits`.
+pub fn with_permission(mode: u32, shift: u32, bits: u32) -> u32 {
+    (mode & !(0o7 << shift)) | ((bits & 0o7) << shift)
+}
+
 /// The string for the lowest three bits of a mode.
-fn permission_id(bits: u32) -> &'static str {
+pub fn permission_id(bits: u32) -> &'static str {
     match bits & 0o7 {
         0 => "none",
         1 => "execute-only",
@@ -137,6 +147,20 @@ pub fn folder_size(folder: PathBuf, cancel: &AtomicBool) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_set_of_permissions_changes_and_a_link_offers_none() {
+        assert_eq!(with_permission(0o4755, 3, 0), 0o4705);
+        assert_eq!(with_permission(0o600, 0, 4), 0o604);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&file, dir.path().join("link")).unwrap();
+        let read = |path: &Path| Properties::read(path, "text/plain").unwrap().mode;
+        assert_eq!(read(&file), Some(0o640));
+        assert_eq!(read(&dir.path().join("link")), None);
+    }
 
     #[test]
     fn a_folder_is_the_sum_of_what_is_under_it_but_not_what_it_links_to() {

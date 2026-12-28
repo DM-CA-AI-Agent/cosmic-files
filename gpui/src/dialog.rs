@@ -12,8 +12,8 @@ use cosmic_files::{
     operation::{Operation, ReplaceRequest, ReplaceResult},
 };
 use cosmic_gpui::{
-    Button, ButtonKind, CosmicTheme, NavItem, TextInput, TextInputEvent, body, caption, card,
-    scroll, switch, title4,
+    Button, ButtonKind, CosmicTheme, Dropdown, NavItem, TextInput, TextInputEvent, body, caption,
+    card, scroll, switch, title4,
 };
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, SharedString,
@@ -21,13 +21,44 @@ use gpui::{
 };
 
 use crate::{
-    properties::Properties,
+    properties::{PERMISSIONS, Properties, permission_id},
     rules::{BadName, new_path},
     text::{text, text_with},
     window::Files,
 };
 
 actions!(files_dialog, [Dismiss]);
+
+/// A row for each of owner, group and other, with what they may do.
+fn permission_rows(properties: &Properties, cx: &mut Context<Files>) -> Vec<gpui::Div> {
+    let Some(mode) = properties.mode else {
+        return Vec::new();
+    };
+    PERMISSIONS
+        .into_iter()
+        .map(|(who, shift)| {
+            let labels = (0..8)
+                .map(|bits| text(permission_id(bits)).to_string())
+                .collect();
+            let selected = usize::try_from((mode >> shift) & 0o7).ok();
+            let files = cx.weak_entity();
+            let choice = Dropdown::new(who, labels, selected, move |bits, window, cx| {
+                let bits = u32::try_from(*bits).unwrap_or_default();
+                // It fails only once the window has gone.
+                let _ = files.update(cx, |files, cx| {
+                    files.set_permissions(shift, bits, window, cx);
+                });
+            });
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(body(text(who)))
+                .child(choice)
+        })
+        .collect()
+}
 
 const CONTEXT: &str = "FilesDialog";
 
@@ -396,7 +427,8 @@ impl Question {
                 content = content
                     .child(title4(properties.name.clone()))
                     .child(body(properties.size.clone()))
-                    .children(properties.lines.iter().cloned().map(body));
+                    .children(properties.lines.iter().cloned().map(body))
+                    .children(permission_rows(properties, cx));
             }
             Self::Overwrite(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();

@@ -34,11 +34,11 @@ use gpui::{
 
 use crate::{
     browser::{Browser, Keep, MODIFIED, Row, SIZE},
-    chooser::{ChooserSettings, Outcome, Selection, matcher, outcome, plain_label},
+    chooser::{self, ChooserSettings, Outcome, Selection, matcher, outcome, plain_label},
     dialog::{Naming, Question},
     ops::{Event, Runner},
     places::{is_favorite, places, toggle_favorite},
-    properties::{Properties, folder_size, size_line},
+    properties::{Properties, folder_size, size_line, with_permission},
     rules::goes_into_itself,
     scan::scan,
     search::search,
@@ -87,6 +87,7 @@ actions!(
         ToggleFavorite,
         Compress,
         ExtractHere,
+        ExtractTo,
         ShowProperties
     ]
 );
@@ -1116,6 +1117,57 @@ impl Files {
         self.start(operation, window, cx);
     }
 
+    /// Asks where, then extracts the selected archives there.
+    fn extract_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.only_archives_selected() {
+            return;
+        }
+        let paths: Box<[PathBuf]> = self.selected_paths().to_vec().into_boxed_slice();
+        let mut settings = ChooserSettings::new(DialogKind::OpenFolder);
+        settings.folder = self.folder();
+        settings.title = Some(text("extract-to-title").to_string());
+        settings.accept_label = Some(text("extract-here").to_string());
+        let answer = chooser::open(settings, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            // It fails when the chooser is cancelled.
+            let Ok(selection) = answer.await else {
+                return;
+            };
+            let Some(to) = selection.paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let operation = Operation::Extract {
+                    to,
+                    paths,
+                    password: None,
+                };
+                this.start(operation, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Gives one of owner, group and other new permissions on the item shown.
+    pub fn set_permissions(
+        &mut self,
+        shift: u32,
+        bits: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Question::Properties(shown)) = &mut self.question else {
+            return;
+        };
+        let Some(mode) = shown.mode else {
+            return;
+        };
+        let mode = with_permission(mode, shift, bits);
+        shown.mode = Some(mode);
+        let path = shown.path.clone();
+        self.start(Operation::SetPermissions { path, mode }, window, cx);
+    }
+
     /// The panel for the one selected item, or for the folder shown.
     fn show_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut selected = self.browser.selection();
@@ -1237,6 +1289,7 @@ impl Files {
             // A file chooser picks files; it does not launch them.
             if self.only_archives_selected() {
                 entries.push(MenuEntry::new(label("extract-here"), ExtractHere));
+                entries.push(MenuEntry::new(label("extract-to"), ExtractTo));
             }
             if self.chooser.is_none() && self.selected_file().is_some() {
                 entries.push(MenuEntry::new(label("open-with"), OpenWith));
@@ -1755,6 +1808,7 @@ impl Files {
         let div = on!(div, ToggleFavorite, |f, _, cx| f.toggle_favorite(cx));
         let div = on!(div, Compress, |f, window, cx| f.compress(window, cx));
         let div = on!(div, ExtractHere, |f, window, cx| f.extract_here(window, cx));
+        let div = on!(div, ExtractTo, |f, window, cx| f.extract_to(window, cx));
         let div = on!(div, ShowProperties, |f, window, cx| f
             .show_properties(window, cx));
         on!(div, EmptyTrash, |f, window, cx| f.empty_trash(window, cx))
