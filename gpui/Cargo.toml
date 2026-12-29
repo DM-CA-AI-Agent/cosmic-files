@@ -12,8 +12,8 @@ cosmic-files = { path = ".." }
 zbus = { version = "6", features = ["tokio-multithread"] }
 # `cosmic-gpui` lives in cosmic-epoch-gpui, so this builds from inside that checkout.
 cosmic-gpui = { path = "../../cosmic-gpui" }
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61" }
-gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "afe5d528ef8883c23f7c44e1e02347c46fe06a61", features = ["font-kit", "wayland", "x11"] }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452" }
+gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "a0711432dc881eea8348e6035933ea27e43c7452", features = ["font-kit", "wayland", "x11"] }
 compio = { version = "0.19", default-features = false, features = ["macros", "polling", "runtime"] }
 dirs = "7.0.0"
 freedesktop-desktop-entry = "0.8"
