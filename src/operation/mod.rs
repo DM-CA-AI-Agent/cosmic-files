@@ -1,6 +1,6 @@
 use compio::runtime::JoinError;
-use cosmic::iced::futures::channel::mpsc::Sender;
-use cosmic::iced::futures::{self, SinkExt, StreamExt, stream};
+use futures::channel::mpsc::Sender;
+use futures::{self, SinkExt, StreamExt, stream};
 use std::borrow::Cow;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
@@ -11,8 +11,9 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
-use crate::app::{ArchiveType, DialogPage, Message, REPLACE_BUTTON_ID};
+use crate::archive::ArchiveType;
 use crate::config::IconSizes;
+use crate::item::Item;
 use crate::item::item_from_path;
 use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
@@ -30,8 +31,19 @@ pub mod reader;
 use self::recursive::{Context, Method};
 pub mod recursive;
 
+/// A file which is already where one is being put, for the user to decide on.
+#[derive(Debug)]
+pub struct ReplaceRequest {
+    pub from: Box<Item>,
+    pub to: Box<Item>,
+    pub multiple: bool,
+    pub conflict_count: usize,
+    /// Where the answer is sent.
+    pub tx: mpsc::Sender<ReplaceResult>,
+}
+
 async fn handle_replace(
-    msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    msg_tx: Arc<TokioMutex<Sender<ReplaceRequest>>>,
     file_from: PathBuf,
     file_to: PathBuf,
     multiple: bool,
@@ -57,17 +69,13 @@ async fn handle_replace(
     let _ = msg_tx
         .lock()
         .await
-        .send(Message::DialogPush(
-            DialogPage::Replace {
-                from: item_from,
-                to: item_to,
-                multiple,
-                apply_to_all: false,
-                conflict_count,
-                tx,
-            },
-            Some(REPLACE_BUTTON_ID.clone()),
-        ))
+        .send(ReplaceRequest {
+            from: item_from,
+            to: item_to,
+            multiple,
+            conflict_count,
+            tx,
+        })
         .await;
     rx.recv().await.unwrap_or(ReplaceResult::Cancel)
 }
@@ -94,7 +102,7 @@ async fn copy_or_move(
     paths: Vec<PathBuf>,
     to: PathBuf,
     method: Method,
-    msg_tx: &Arc<TokioMutex<Sender<Message>>>,
+    msg_tx: &Arc<TokioMutex<Sender<ReplaceRequest>>>,
     controller: Controller,
 ) -> Result<OperationSelection, OperationError> {
     let msg_tx = msg_tx.clone();
@@ -173,7 +181,7 @@ async fn copy_or_move(
                         }
                     }
                 })
-                .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>()
+                .collect::<futures::stream::FuturesOrdered<_>>()
                 .fold(Vec::new(), |mut pairs, pair| async move {
                     if let Some(pair) = pair {
                         pairs.push(pair);
@@ -687,7 +695,7 @@ impl Operation {
     /// Perform the operation
     pub async fn perform(
         self,
-        msg_tx: &Arc<TokioMutex<Sender<Message>>>,
+        msg_tx: &Arc<TokioMutex<Sender<ReplaceRequest>>>,
         controller: Controller,
     ) -> Result<OperationSelection, OperationError> {
         let controller_clone = controller.clone();
@@ -1253,20 +1261,20 @@ mod tests {
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
-    use cosmic::iced::futures::channel::mpsc;
-    use cosmic::iced::futures::{StreamExt, future};
+    use futures::channel::mpsc;
+    use futures::{StreamExt, future};
     use log::debug;
     use tempfile::tempdir;
     use test_log::test;
     use tokio::sync;
 
+    use super::ReplaceRequest;
     use super::{Controller, Operation, OperationError, OperationSelection, ReplaceResult};
-    use crate::app::test_utils::{
+    use crate::fl;
+    use crate::test_utils::{
         NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, empty_fs, filter_dirs, filter_files,
         simple_fs,
     };
-    use crate::app::{DialogPage, Message};
-    use crate::fl;
 
     /// Simple wrapper around `[Operation::Copy]`
     pub async fn operation_copy(
@@ -1291,17 +1299,11 @@ mod tests {
         // Concurrently handling messages will prevent the mpsc channel from blocking when full.
         let handle_messages = async move {
             while let Some(msg) = rx.next().await {
-                match msg {
-                    Message::DialogPush(DialogPage::Replace { tx, .. }, _id_to_focus) => {
-                        debug!("[{id}] Replace request");
-                        tx.send(ReplaceResult::Cancel)
-                            .await
-                            .expect("Sending a response to a replace request should succeed");
-                    }
-                    _ => unreachable!(
-                        "Only [ `Message::PendingProgress`, `Message::DialogPush(DialogPage::Replace)` ] are sent from operation"
-                    ),
-                }
+                let ReplaceRequest { tx, .. } = msg;
+                debug!("[{id}] Replace request");
+                tx.send(ReplaceResult::Cancel)
+                    .await
+                    .expect("Sending a response to a replace request should succeed");
             }
         };
 

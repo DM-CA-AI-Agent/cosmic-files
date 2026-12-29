@@ -9,7 +9,6 @@ base-dir := absolute_path(clean(rootdir / prefix))
 export INSTALL_DIR := base-dir / 'share'
 
 cargo-target-dir := env('CARGO_TARGET_DIR', 'target')
-bin-src := cargo-target-dir / 'release' / name
 bin-dst := base-dir / 'bin' / name
 
 thumbnailer-bin-name := name + '-thumbnailer'
@@ -17,7 +16,6 @@ thumbnailer-bin-src := cargo-target-dir / 'release' / thumbnailer-bin-name
 thumbnailer-bin-dst := base-dir / 'bin' / thumbnailer-bin-name
 
 applet-name := name + '-applet'
-applet-src := cargo-target-dir / 'release' / applet-name
 applet-dst := base-dir / 'bin' / applet-name
 
 desktop := APPID + '.desktop'
@@ -35,6 +33,10 @@ thumbnailer-dst := clean(rootdir / prefix) / 'share' / 'thumbnailers' / thumbnai
 icons-src := 'res' / 'icons' / 'hicolor'
 icons-dst := clean(rootdir / prefix) / 'share' / 'icons' / 'hicolor'
 
+# The interface is the package in gpui/. It builds from inside the cosmic-epoch-gpui
+# checkout, and it draws the desktop too when run under the applet's name.
+app-src := cargo-target-dir / 'release' / 'cosmic-files-gpui'
+
 # Default recipe which runs `just build-release`
 default: build-release
 
@@ -51,8 +53,7 @@ clean-dist: clean clean-vendor
 
 # Compiles with debug profile
 build-debug *args:
-    cargo build {{args}}
-    cargo build --package {{applet-name}} {{args}}
+    cargo build --package cosmic-files-gpui {{args}}
     cargo build --package {{thumbnailer-bin-name}} {{args}}
 
 # Compiles with release profile
@@ -75,30 +76,30 @@ dev *args:
 
 # Run with debug logs
 run *args:
-    cargo build --release
-    env RUST_LOG=cosmic_files=debug RUST_BACKTRACE=full {{bin-src}} {{args}}
+    cargo build --release --package cosmic-files-gpui
+    env RUST_LOG=cosmic_files=debug,cosmic_files_gpui=debug RUST_BACKTRACE=full {{app-src}} {{args}}
 
 # Run tests
 test *args:
     cargo test {{args}}
 
 flamegraph *args:
-    cargo flamegraph --release --bin cosmic-files -- --no-daemon {{args}}
+    cargo flamegraph --release --bin cosmic-files-gpui -- {{args}}
     xdg-open flamegraph.svg
 
 heaptrack *args:
     #!/usr/bin/env bash
     set -ex
     rm -fv heaptrack.cosmic-files.*
-    cargo heaptrack --profile release-with-debug --bin cosmic-files -- --no-daemon {{args}}
+    cargo heaptrack --profile release-with-debug --bin cosmic-files-gpui -- {{args}}
     zstd -dc < heaptrack.cosmic-files.*.raw.zst | /usr/lib/heaptrack/libexec/heaptrack_interpret | zstd -c > heaptrack.cosmic-files.zst
     heaptrack_gui heaptrack.cosmic-files.zst
 
 # Installs files
 install:
-    install -Dm0755 {{bin-src}} {{bin-dst}}
+    install -Dm0755 {{app-src}} {{bin-dst}}
     install -Dm0755 {{thumbnailer-bin-src}} {{thumbnailer-bin-dst}}
-    install -Dm0755 {{applet-src}} {{applet-dst}}
+    install -Dm0755 {{app-src}} {{applet-dst}}
     install -Dm0644 {{desktop-src}} {{desktop-dst}}
     install -Dm0644 {{metainfo-src}} {{metainfo-dst}}
     install -Dm0644 {{thumbnailer-src}} {{thumbnailer-dst}}
@@ -108,7 +109,7 @@ install:
 
 # Installs applet files
 install-applet:
-    install -Dm0755 {{applet-src}} {{applet-dst}}
+    install -Dm0755 {{app-src}} {{applet-dst}}
 
 # Uninstalls installed files
 uninstall:

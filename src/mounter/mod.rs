@@ -1,5 +1,4 @@
-use cosmic::iced::Subscription;
-use cosmic::{Task, widget};
+use futures::{future::BoxFuture, stream::BoxStream};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -75,7 +74,8 @@ impl MounterItem {
         }
     }
 
-    pub fn icon(&self, symbolic: bool) -> Option<widget::icon::Handle> {
+    /// A theme icon name, or the path of a picture.
+    pub fn icon(&self, symbolic: bool) -> Option<String> {
         match self {
             #[cfg(feature = "gvfs")]
             Self::Gvfs(item) => item.icon(symbolic),
@@ -112,18 +112,24 @@ pub enum MounterMessage {
 }
 
 pub trait Mounter: Send + Sync {
+    /// What happens to drives. There is one queue
+    /// of events, so ask once for the whole app.
+    fn watch(&self) -> BoxStream<'static, MounterMessage>;
+    /// Mounts the server or share at `uri`. Says whether it worked.
+    fn connect(&self, uri: String) -> BoxFuture<'static, bool>;
+    /// Mounts a volume; the result also arrives from [`Mounter::watch`].
+    fn attach(&self, item: MounterItem) -> BoxFuture<'static, ()>;
+    /// Unmounts or ejects.
+    fn detach(&self, item: MounterItem);
     fn items(&self, sizes: IconSizes) -> Option<MounterItems>;
-    //TODO: send result
-    fn mount(&self, item: MounterItem) -> Task<()>;
-    fn network_drive(&self, uri: String) -> Task<bool>;
     fn network_scan(&self, uri: &str, sizes: IconSizes) -> Option<Result<Vec<Item>, String>>;
     fn dir_info(&self, uri: &str) -> Option<(String, String, Option<PathBuf>)>;
-    fn unmount(&self, item: MounterItem) -> Task<()>;
-    fn subscription(&self) -> Subscription<MounterMessage>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MounterKey(pub &'static str);
+/// Where the answer to a password question goes. Dropping it gives up.
+pub type AuthReply = tokio::sync::mpsc::Sender<MounterAuth>;
 pub type MounterMap = BTreeMap<MounterKey, Box<dyn Mounter>>;
 pub type Mounters = Arc<MounterMap>;
 

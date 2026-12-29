@@ -8,10 +8,11 @@ rust-version = "1.95"
 
 [dependencies]
 anyhow = "1"
+cosmic-config = { git = "https://github.com/pop-os/libcosmic.git", package = "cosmic-config", default-features = false, features = ["macro"] }
+freedesktop-desktop-entry = { version = "0.8", optional = true }
 jiff = "0.2"
 jiff-icu = "0.2"
 icu = { version = "2.4.0", features = ["compiled_data"] }
-cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", optional = true }
 cosmic-mime-apps = { git = "https://github.com/pop-os/cosmic-mime-apps.git", optional = true }
 dirs = "7.0.0"
 gio = { version = "0.22", optional = true }
@@ -23,8 +24,6 @@ libc = "0.2"
 log.workspace = true
 mime_guess = "2"
 notify-debouncer-full = "0.7"
-notify-rust = { version = "4", optional = true }
-open = "5.4.5"
 paste = "1.0"
 regex = "1"
 rustc-hash = "2.1"
@@ -32,10 +31,9 @@ serde = { version = "1", features = ["serde_derive"] }
 shlex = { version = "2.0" }
 tempfile = "3"
 tikv-jemallocator = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["process", "sync"] }
+tokio = { version = "1", features = ["macros", "process", "rt", "sync", "time"] }
 url = "2.5"
 walkdir = "2.5.0"
-wayland-client = { version = "0.31.15", optional = true }
 xdg = { version = "3.0", optional = true }
 xdg-mime = { git = "https://github.com/ebassi/xdg-mime-rs" }
 # Compression
@@ -43,7 +41,6 @@ bzip2 = { version = "0.6", optional = true }           #TODO: replace with pure 
 flate2 = "1.1"
 tar = "0.4.46"
 lzma-rust2 = { version = "0.25", optional = true }
-ordermap = { version = "1.2.2", features = ["serde"] }
 # Internationalization
 i18n-embed = { version = "0.16", features = [
     "fluent-system",
@@ -57,10 +54,9 @@ md-5 = "0.11"
 sha2 = "0.11"
 png = "0.18"
 jxl-image-rs-integration = "0.8"
-num_cpus = "1.17.0"
 filetime = "0.2"
+futures = "0.3"
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 thiserror = "2.0.21"
 atomic_float = "1.1.0"
 num_enum = "0.7.6"
@@ -71,20 +67,6 @@ bstr = "1.13.1"
 version = "0.19"
 default-features = false
 features = ["fs", "io", "macros", "polling", "runtime"]
-
-[dependencies.libcosmic]
-git = "https://github.com/pop-os/libcosmic.git"
-default-features = false
-#TODO: a11y feature crashes
-features = [
-    "about",
-    "advanced-shaping",
-    "autosize",
-    "multi-window",
-    "tokio",
-    "winit",
-    "surface-message",
-]
 
 # Default features - time + jiff
 [dependencies.zip]
@@ -122,19 +104,12 @@ default = [
     "gvfs",
     "io-uring",
     "lzma-rust2",
-    "notify",
-    "wayland",
-    "wgpu",
 ]
-dbus-config = ["libcosmic/dbus-config"]
-desktop = ["libcosmic/desktop", "dep:cosmic-mime-apps", "dep:xdg"]
-desktop-applet = []
+dbus-config = ["cosmic-config/dbus"]
+desktop = ["dep:cosmic-mime-apps", "dep:freedesktop-desktop-entry", "dep:xdg"]
 gvfs = ["dep:gio", "dep:glib"]
 io-uring = ["compio/io-uring"]
 jemalloc = ["dep:tikv-jemallocator"]
-notify = ["dep:notify-rust"]
-wayland = ["libcosmic/wayland", "dep:cctk", "dep:wayland-client"]
-wgpu = ["libcosmic/wgpu"]
 
 [profile.dev]
 opt-level = 1
@@ -142,10 +117,6 @@ opt-level = 1
 [profile.release-with-debug]
 inherits = "release"
 debug = true
-
-[target.'cfg(unix)'.dependencies]
-fork = "0.11"
-uzers = "0.12.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs = "0.18"
@@ -176,7 +147,7 @@ tokio = { version = "1", features = ["rt", "macros"] }
 # smithay-clipboard = { path = "../smithay-clipboard" }
 
 [workspace]
-members = ["cosmic-files-applet", "cosmic-files-thumbnailer"]
+members = ["cosmic-files-thumbnailer", "gpui"]
 
 [workspace.dependencies]
 image = "0.25"

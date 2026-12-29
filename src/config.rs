@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::any::TypeId;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 
-use cosmic::cosmic_config::cosmic_config_derive::CosmicConfigEntry;
-use cosmic::cosmic_config::{self, CosmicConfigEntry};
-use cosmic::iced::Subscription;
-use cosmic::{Application, theme};
+use cosmic_config::cosmic_config_derive::CosmicConfigEntry;
+use cosmic_config::{ConfigSet as _, CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
 
-use crate::FxOrderMap;
-use crate::app::App;
-use crate::location::Location;
-use crate::tab::{HeadingOptions, View};
+use crate::view::View;
 
 pub use crate::context_action::{ContextActionPreset, ContextActionSelection};
+
+/// The name the settings are kept under.
+pub const APP_ID: &str = "com.system76.CosmicFiles";
 
 pub const CONFIG_VERSION: u64 = 1;
 
@@ -37,24 +34,6 @@ pub enum AppTheme {
     Dark,
     Light,
     System,
-}
-
-impl AppTheme {
-    pub fn theme(&self) -> theme::Theme {
-        match self {
-            Self::Dark => {
-                let mut t = theme::system_dark();
-                t.theme_type.prefer_dark(Some(true));
-                t
-            }
-            Self::Light => {
-                let mut t = theme::system_light();
-                t.theme_type.prefer_dark(Some(false));
-                t
-            }
-            Self::System => theme::system_preference(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -149,57 +128,6 @@ pub enum TypeToSearch {
 
 #[derive(Clone, CosmicConfigEntry, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
-pub struct State {
-    pub sort_names: FxOrderMap<String, (HeadingOptions, bool)>,
-    pub dialog_sort_name: (HeadingOptions, bool),
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            sort_names: FxOrderMap::from_iter(dirs::download_dir().into_iter().map(|dir| {
-                (
-                    Location::Path(dir).normalize().to_string(),
-                    (HeadingOptions::Modified, false),
-                )
-            })),
-            dialog_sort_name: (HeadingOptions::Modified, false),
-        }
-    }
-}
-
-impl State {
-    pub fn load() -> (Option<cosmic_config::Config>, Self) {
-        match cosmic_config::Config::new_state(App::APP_ID, CONFIG_VERSION) {
-            Ok(config_handler) => {
-                let config = match Self::get_entry(&config_handler) {
-                    Ok(ok) => ok,
-                    Err((errs, config)) => {
-                        log::info!("errors loading config: {errs:?}");
-                        config
-                    }
-                };
-                (Some(config_handler), config)
-            }
-            Err(err) => {
-                log::error!("failed to create config handler: {err}");
-                (None, Self::default())
-            }
-        }
-    }
-
-    pub fn subscription() -> Subscription<cosmic_config::Update<Self>> {
-        struct ConfigSubscription;
-        cosmic_config::config_state_subscription(
-            TypeId::of::<ConfigSubscription>(),
-            App::APP_ID.into(),
-            CONFIG_VERSION,
-        )
-    }
-}
-
-#[derive(Clone, CosmicConfigEntry, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
 pub struct Config {
     pub app_theme: AppTheme,
     pub dialog: DialogConfig,
@@ -214,8 +142,50 @@ pub struct Config {
 }
 
 impl Config {
+    /// Changes the stored settings, for front ends that have no handle on them.
+    /// Returns the settings as they now are.
+    pub fn update(change: impl FnOnce(&mut Self)) -> Self {
+        let (handler, mut config) = Self::load();
+        let before = config.clone();
+        change(&mut config);
+        if let Some(handler) = handler {
+            config.write_changes(&before, &handler);
+        }
+        config
+    }
+
+    /// Writes only the keys that differ from `before`. `write_entry` would write
+    /// them all, replacing any that could not be read with their defaults.
+    fn write_changes(&self, before: &Self, handler: &cosmic_config::Config) {
+        macro_rules! write {
+            ($($key:ident),+) => {
+                // Stops compiling when a setting is added and not listed here.
+                let Self { $($key),+ } = self;
+                $(
+                    if *$key != before.$key
+                        && let Err(err) = handler.set(stringify!($key), $key)
+                    {
+                        log::error!("failed to save {}: {err}", stringify!($key));
+                    }
+                )+
+            };
+        }
+        write!(
+            app_theme,
+            dialog,
+            desktop,
+            context_actions,
+            thumb_cfg,
+            favorites,
+            show_details,
+            show_recents,
+            tab,
+            type_to_search
+        );
+    }
+
     pub fn load() -> (Option<cosmic_config::Config>, Self) {
-        match cosmic_config::Config::new(App::APP_ID, CONFIG_VERSION) {
+        match cosmic_config::Config::new(APP_ID, CONFIG_VERSION) {
             Ok(config_handler) => {
                 let config = match Self::get_entry(&config_handler) {
                     Ok(ok) => ok,
@@ -231,15 +201,6 @@ impl Config {
                 (None, Self::default())
             }
         }
-    }
-
-    pub fn subscription() -> Subscription<cosmic_config::Update<Self>> {
-        struct ConfigSubscription;
-        cosmic_config::config_subscription(
-            TypeId::of::<ConfigSubscription>(),
-            App::APP_ID.into(),
-            CONFIG_VERSION,
-        )
     }
 
     /// Construct tab config for dialog
@@ -351,9 +312,9 @@ impl Default for ThumbCfg {
     }
 }
 
-/// Global and local [`crate::tab::Tab`] config.
+/// Global and local a tab config.
 ///
-/// [`TabConfig`] contains options that are passed to each instance of [`crate::tab::Tab`].
+/// [`TabConfig`] contains options that are passed to each instance of a tab.
 /// These options are set globally through the main config, but each tab may change options
 /// locally. Local changes aren't saved to the main config.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, CosmicConfigEntry, Deserialize, Serialize)]

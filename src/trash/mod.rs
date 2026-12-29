@@ -1,4 +1,3 @@
-use cosmic::widget;
 use regex::Regex;
 use std::path::Path;
 
@@ -43,26 +42,6 @@ pub trait TrashExt {
     fn scan(_sizes: IconSizes) -> Vec<Item>;
 
     fn scan_search<F: Fn(SearchItem) -> bool + Sync>(_callback: F, _regex: &Regex);
-
-    fn icon(icon_size: u16) -> widget::icon::Handle {
-        widget::icon::from_name(if Self::is_empty() {
-            "user-trash"
-        } else {
-            "user-trash-full"
-        })
-        .size(icon_size)
-        .handle()
-    }
-
-    fn icon_symbolic(icon_size: u16) -> widget::icon::Handle {
-        widget::icon::from_name(if Self::is_empty() {
-            "user-trash-symbolic"
-        } else {
-            "user-trash-full-symbolic"
-        })
-        .size(icon_size)
-        .handle()
-    }
 }
 
 fn is_trash_root(root: &Path) -> bool {

@@ -94,3 +94,22 @@ pub fn localize() {
         eprintln!("Error while loading language for COSMIC Files {error}");
     }
 }
+
+/// The translation of a message without arguments, for front ends outside this crate.
+pub fn message(id: &str) -> Option<String> {
+    LANGUAGE_LOADER.has(id).then(|| LANGUAGE_LOADER.get(id))
+}
+
+/// Like [`message`], for a message with one argument.
+pub fn message_with(id: &str, name: &str, value: &str) -> Option<String> {
+    LANGUAGE_LOADER
+        .has(id)
+        .then(|| LANGUAGE_LOADER.get_args(id, std::collections::HashMap::from([(name, value)])))
+}
+
+/// Like [`message_with`], for a count, so the translation can pick a plural form.
+pub fn message_count(id: &str, name: &str, count: usize) -> Option<String> {
+    LANGUAGE_LOADER
+        .has(id)
+        .then(|| LANGUAGE_LOADER.get_args(id, std::collections::HashMap::from([(name, count)])))
+}

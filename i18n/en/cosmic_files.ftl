@@ -396,3 +396,9 @@ sort-newest-first = Newest first
 sort-oldest-first = Oldest first
 sort-smallest-to-largest = Smallest to largest
 sort-largest-to-smallest = Largest to smallest
+
+## Search
+search = Search
+location = Location
+always-use = Always open this kind of file with it
+close = Close

@@ -1,53 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use cosmic::widget::icon;
 use mime_guess::Mime;
-use rustc_hash::FxHashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
-pub const FALLBACK_MIME_ICON: &str = "text-x-generic";
-
-#[derive(Debug, Eq, Hash, PartialEq)]
-struct MimeIconKey {
-    mime: Mime,
-    size: u16,
-}
-
+/// The shared MIME database, loaded once.
 #[derive(Default)]
 pub struct MimeIconCache {
-    cache: FxHashMap<MimeIconKey, Option<icon::Handle>>,
     #[cfg(unix)]
     pub shared_mime_info: xdg_mime::SharedMimeInfo,
-}
-
-impl MimeIconCache {
-    #[cfg(not(unix))]
-    pub fn get(&mut self, _key: MimeIconKey) -> Option<icon::Handle> {
-        None
-    }
-
-    #[cfg(unix)]
-    fn get(&mut self, key: MimeIconKey) -> Option<icon::Handle> {
-        self.cache
-            .entry(key)
-            .or_insert_with_key(|key| {
-                let mut icon_names = self.shared_mime_info.lookup_icon_names(&key.mime);
-                if icon_names.is_empty() {
-                    return None;
-                }
-                let icon_name = icon_names.remove(0);
-                let mut named = icon::from_name(icon_name).prefer_svg(true).size(key.size);
-                if !icon_names.is_empty() {
-                    let fallback_names =
-                        icon_names.into_iter().map(std::borrow::Cow::from).collect();
-                    named = named.fallback(Some(icon::IconFallback::Names(fallback_names)));
-                }
-                Some(named.handle())
-            })
-            .clone()
-    }
 }
 
 pub static MIME_ICON_CACHE: LazyLock<Mutex<MimeIconCache>> =
@@ -100,17 +62,6 @@ pub fn mime_for_path(
         mime_guess::from_path(path).first_or_octet_stream()
     } else {
         guessed_mime.clone()
-    }
-}
-
-pub fn mime_icon(mime: Mime, size: u16) -> icon::Handle {
-    let mut mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
-    match mime_icon_cache.get(MimeIconKey { mime, size }) {
-        Some(handle) => handle,
-        None => icon::from_name(FALLBACK_MIME_ICON)
-            .prefer_svg(true)
-            .size(size)
-            .handle(),
     }
 }
 

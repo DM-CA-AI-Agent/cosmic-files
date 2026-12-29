@@ -9,7 +9,7 @@ use compio::buf::{IntoInner, IoBuf};
 use compio::driver::ToSharedFd;
 use compio::driver::op::AsyncifyFd;
 use compio::io::{AsyncReadAt, AsyncWriteAtExt};
-use cosmic::iced::futures;
+use futures;
 use futures::{FutureExt, StreamExt};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -541,7 +541,7 @@ impl Op {
             }
         }
 
-        let (from_file_open_result, metadata, to_file_open_result) = cosmic::iced::futures::join!(
+        let (from_file_open_result, metadata, to_file_open_result) = futures::join!(
             async {
                 compio::fs::OpenOptions::new()
                     .read(true)

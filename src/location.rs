@@ -150,16 +150,6 @@ impl Location {
         }
     }
 
-    pub(crate) fn into_path_opt(self) -> Option<PathBuf> {
-        match self {
-            Self::Desktop(path, ..) => Some(path),
-            Self::Path(path) => Some(path),
-            Self::Search(SearchLocation::Path(path), ..) => Some(path),
-            Self::Network(_, _, path) => path,
-            _ => None,
-        }
-    }
-
     pub fn with_path(&self, path: PathBuf) -> Self {
         let path = Self::expand_tilde(path);
         match self {

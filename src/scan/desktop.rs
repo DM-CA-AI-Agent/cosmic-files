@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::config::{DesktopConfig, IconSizes};
 use crate::fl;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, item_from_path};
+use crate::item::{DirSize, Item, ItemMetadata, ItemThumbnail, item_from_path};
 use crate::location::Location;
 use crate::mounter::MOUNTERS;
 use crate::scan::scan_path;
@@ -47,12 +47,7 @@ pub fn scan_desktop(
                 item.name = mounter_item.name();
                 item.display_name = Item::display_name(&item.name);
 
-                //TODO: use icon size for mounter item icon
-                if let Some(icon) = mounter_item.icon(false) {
-                    item.icon_handle_grid.clone_from(&icon);
-                    item.icon_handle_list.clone_from(&icon);
-                    item.icon_handle_list_condensed = icon;
-                }
+                item.icon = mounter_item.icon(false).or(item.icon);
 
                 Some(item)
             }));
@@ -67,14 +62,15 @@ pub fn scan_desktop(
             entries: Trash::entries() as u64,
         };
 
-        let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = {
-            (
-                "inode/directory".parse().unwrap(),
-                Trash::icon(sizes.grid()),
-                Trash::icon(sizes.list()),
-                Trash::icon(sizes.list_condensed()),
-            )
-        };
+        let mime = "inode/directory".parse().unwrap();
+        let icon = Some(
+            if Trash::is_empty() {
+                "user-trash"
+            } else {
+                "user-trash-full"
+            }
+            .to_owned(),
+        );
 
         items.push(Item {
             name,
@@ -85,12 +81,9 @@ pub fn scan_desktop(
             location_opt: Some(Location::Trash),
             image_dimensions: None,
             mime,
-            icon_handle_grid,
-            icon_handle_list,
-            icon_handle_list_condensed,
+            icon,
             thumbnail_opt: Some(ItemThumbnail::NotImage),
             dir_size: DirSize::NotDirectory,
-            state: ItemState::default(),
         });
     }
 

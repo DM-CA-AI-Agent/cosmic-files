@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use bstr::{BString, ByteSlice, ByteVec};
-use cosmic::widget;
 pub use mime_guess::Mime;
 #[cfg(feature = "desktop")]
 use notify_debouncer_full::notify;
@@ -187,8 +186,8 @@ pub struct MimeApp {
     pub path: Option<PathBuf>,
     pub name: String,
     pub exec: Option<String>,
-    icon_name: Box<str>,
-    icon: std::sync::OnceLock<widget::icon::Handle>,
+    /// A theme icon name, or the path of a picture.
+    pub icon_name: Box<str>,
     is_default: Arc<RwLock<FxHashSet<Box<str>>>>,
     no_display: Arc<AtomicBool>,
 }
@@ -210,19 +209,6 @@ impl MimeApp {
 
     pub fn no_display(&self) -> bool {
         self.no_display.load(atomic::Ordering::Relaxed)
-    }
-
-    pub fn icon(&self) -> widget::icon::Handle {
-        self.icon
-            .get_or_init(|| {
-                let name = &*self.icon_name;
-                if name.starts_with('/') {
-                    cosmic::widget::icon::from_path(PathBuf::from(name))
-                } else {
-                    cosmic::widget::icon::from_name(name).size(32).handle()
-                }
-            })
-            .clone()
     }
 }
 
@@ -320,7 +306,7 @@ impl MimeAppCache {
     pub fn reload(&mut self) {
         use crate::localize::LANGUAGE_SORTER;
         use crate::mime_icon;
-        use cosmic::desktop::fde;
+        use freedesktop_desktop_entry as fde;
         use std::borrow::Cow;
 
         let start = Instant::now();
@@ -349,7 +335,6 @@ impl MimeAppCache {
                 name: name.into(),
                 exec: desktop_entry.exec().map(String::from),
                 icon_name: desktop_entry.icon().unwrap_or_default().into(),
-                icon: std::sync::OnceLock::new(),
                 is_default: Arc::new(RwLock::default()),
                 no_display: Arc::new(AtomicBool::new(false)),
             });
@@ -505,12 +490,6 @@ impl MimeAppCache {
 
     pub fn get(&self, key: &Mime) -> &[Arc<MimeApp>] {
         self.cache.get(key).map_or(&[], Vec::as_slice)
-    }
-
-    pub fn icons(&self, key: &Mime) -> Vec<widget::icon::Handle> {
-        self.cache
-            .get(key)
-            .map_or_else(Vec::new, |apps| apps.iter().map(|app| app.icon()).collect())
     }
 
     fn get_default_terminal(&self) -> Option<String> {

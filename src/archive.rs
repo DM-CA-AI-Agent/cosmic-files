@@ -1,6 +1,5 @@
 use crate::mime_icon::mime_for_path;
 use crate::operation::{Controller, OpReader, OperationError, OperationErrorType, SYNC_BATCH};
-use cosmic::iced::futures;
 use jiff::Zoned;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -334,4 +333,30 @@ pub fn system_time_to_zip_date_time(system_time: SystemTime) -> Option<zip::Date
         date_time.second() as u8,
     )
     .ok()
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ArchiveType {
+    Tgz,
+    #[default]
+    Zip,
+}
+
+impl ArchiveType {
+    pub const fn all() -> &'static [Self] {
+        &[Self::Tgz, Self::Zip]
+    }
+
+    pub const fn extension(&self) -> &str {
+        match self {
+            Self::Tgz => ".tgz",
+            Self::Zip => ".zip",
+        }
+    }
+}
+
+impl AsRef<str> for ArchiveType {
+    fn as_ref(&self) -> &str {
+        self.extension()
+    }
 }
